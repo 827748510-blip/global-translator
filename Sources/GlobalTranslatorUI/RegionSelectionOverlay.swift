@@ -527,6 +527,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
     private enum DragInteraction {
         case none
         case pickingRegion(downPoint: CGPoint)
+        case pendingDoubleClickCopy
         case resizing(handle: SelectionResizeHandle, initialRect: CGRect, startPoint: CGPoint)
         case drawingRect(origin: CGPoint)
         case drawingArrow(start: CGPoint)
@@ -594,8 +595,8 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
 
     // MARK: - Test Seams
 
-    public func handlePointerForTesting(_ phase: SelectionPointerPhase, at location: CGPoint) {
-        handlePointer(phase, at: location, clickCount: 1)
+    public func handlePointerForTesting(_ phase: SelectionPointerPhase, at location: CGPoint, clickCount: Int = 1) {
+        handlePointer(phase, at: location, clickCount: clickCount)
     }
 
     public func handleHoverForTesting(at location: CGPoint) {
@@ -616,6 +617,10 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
     public var isEditingSelectionForTesting: Bool {
         if case .editing = self.phase { return true }
         return false
+    }
+
+    public var isEditingTextForTesting: Bool {
+        toolbarState.isEditingText
     }
 
     public var annotationsCountForTesting: Int {
@@ -1006,6 +1011,8 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                                 startPoint: location
                             )
                         }
+                    } else if clickCount >= 2 {
+                        dragInteraction = .pendingDoubleClickCopy
                     } else {
                         dragInteraction = .resizing(
                             handle: .move,
@@ -1014,11 +1021,19 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                         )
                     }
                 case .rectangle:
-                    let clamped = clampPoint(location, to: selectionRect)
-                    dragInteraction = .drawingRect(origin: clamped)
+                    if clickCount >= 2 {
+                        dragInteraction = .pendingDoubleClickCopy
+                    } else {
+                        let clamped = clampPoint(location, to: selectionRect)
+                        dragInteraction = .drawingRect(origin: clamped)
+                    }
                 case .arrow:
-                    let clamped = clampPoint(location, to: selectionRect)
-                    dragInteraction = .drawingArrow(start: clamped)
+                    if clickCount >= 2 {
+                        dragInteraction = .pendingDoubleClickCopy
+                    } else {
+                        let clamped = clampPoint(location, to: selectionRect)
+                        dragInteraction = .drawingArrow(start: clamped)
+                    }
                 case .text:
                     if let hitItem = hitTestTextAnnotationItem(at: location) {
                         if clickCount >= 2 {
@@ -1038,7 +1053,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
 
         case .dragged:
             switch dragInteraction {
-            case .none, .pickingRegion:
+            case .none, .pickingRegion, .pendingDoubleClickCopy:
                 break
             case .resizing(let handle, let initialRect, let startPoint):
                 let bounds = activeScreenFrame ?? selectionRect
@@ -1105,6 +1120,12 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
 
         case .up:
             switch dragInteraction {
+            case .pendingDoubleClickCopy:
+                dragInteraction = .none
+                if selectionRect.contains(location) {
+                    confirmSelection(action: .copyImage)
+                    return
+                }
             case .drawingRect:
                 if let draft = draftAnnotation,
                    case .rectangle(let rect, _) = draft.kind,

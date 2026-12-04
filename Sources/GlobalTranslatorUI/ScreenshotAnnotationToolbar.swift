@@ -226,8 +226,8 @@ struct ScreenshotAnnotationToolbarView: View {
                 systemImage: "doc.on.doc",
                 isPrimary: hasAnnotations,
                 hint: hasAnnotations
-                    ? "复制带标注截图到剪贴板 (Enter / ⌘C)"
-                    : "复制截图到剪贴板 (⌘C)",
+                    ? "复制带标注截图到剪贴板 (双击 / Enter / ⌘C)"
+                    : "复制截图到剪贴板 (双击 / ⌘C)",
                 action: onCopy
             )
             actionPillButton(

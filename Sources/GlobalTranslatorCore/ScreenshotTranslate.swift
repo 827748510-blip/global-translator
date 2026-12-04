@@ -43,7 +43,7 @@ public enum ScreenshotTranslateSupport {
     public static let missingDeepSeekKeyCopy = SelectionTranslateSupport.missingDeepSeekKeyCopy
     public static let translatorUnavailableCopy = "翻译服务未就绪"
     public static let overlayHintCopy = "点击自动选中窗口，或拖选自定义区域，Esc 取消"
-    public static let editingHintCopy = "可微调边框、画框/箭头/打字备注；Enter 确认，Esc 取消"
+    public static let editingHintCopy = "可微调边框或标注；双击选区复制，Enter 确认，Esc 取消"
     public static let minRegionSize: CGFloat = 8
     /// Preferred scripts/languages so Vision skips full multi-script auto-detection
     /// on every screenshot crop while covering CJK and English mixed regions.
