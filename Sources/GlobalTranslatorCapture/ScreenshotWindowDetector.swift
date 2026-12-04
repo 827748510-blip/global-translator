@@ -7,7 +7,21 @@ public enum ScreenshotWindowDetector {
     private static let ignoredOwnerNames: Set<String> = [
         "Window Server",
         "Dock",
-        "Wallpaper"
+        "程序坞",
+        "Wallpaper",
+        "墙纸",
+        "Notification Center",
+        "通知中心",
+        "Control Center",
+        "控制中心"
+    ]
+
+    private static let ignoredBundleIdentifiers: Set<String> = [
+        "com.apple.dock",
+        "com.apple.notificationcenterui",
+        "com.apple.WindowManager",
+        "com.apple.wallpaper.agent",
+        "com.apple.screencaptureui"
     ]
 
     public static func onScreenWindows(
@@ -31,7 +45,10 @@ public enum ScreenshotWindowDetector {
     public static func parseWindowList(
         _ windows: [[String: Any]],
         excludingPID: Int32,
-        primaryDisplayFrame: CGRect
+        primaryDisplayFrame: CGRect,
+        bundleIdentifierForPID: (Int32) -> String? = { pid in
+            NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        }
     ) -> [ScreenshotWindowCandidate] {
         var candidates: [ScreenshotWindowCandidate] = []
         candidates.reserveCapacity(windows.count)
@@ -40,7 +57,7 @@ public enum ScreenshotWindowDetector {
             guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   ownerPID != excludingPID,
                   let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == 0,
+                  isCapturableWindowLayer(layer),
                   let windowID = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
                 continue
             }
@@ -50,11 +67,24 @@ public enum ScreenshotWindowDetector {
                ignoredOwnerNames.contains(ownerName) {
                 continue
             }
+            if let bundleID = bundleIdentifierForPID(ownerPID),
+               ignoredBundleIdentifiers.contains(bundleID) {
+                continue
+            }
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let quartzBounds = CGRect(dictionaryRepresentation: boundsDict),
                   quartzBounds.width >= 40,
                   quartzBounds.height >= 40 else {
                 continue
+            }
+            if layer > 0,
+               quartzBounds.width >= primaryDisplayFrame.width * 0.98,
+               quartzBounds.height >= primaryDisplayFrame.height * 0.98 {
+                let windowName = (info[kCGWindowName as String] as? String ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if windowName.isEmpty {
+                    continue
+                }
             }
             let appKitFrame = CoordinateConverter.quartzTopLeftFrameToAppKitGlobal(
                 quartzBounds,
@@ -69,5 +99,12 @@ public enum ScreenshotWindowDetector {
             )
         }
         return candidates
+    }
+
+    private static func isCapturableWindowLayer(_ layer: Int) -> Bool {
+        // 0: normal window, 3: floating/extension popup, 8: modal dialog,
+        // 19: utility, 25: status popover, 101: dropdown/context menu.
+        // Exclude Dock (20), Notification Center host (23), menu bar (24), and desktop widgets (<0).
+        layer >= 0 && layer <= 101 && layer != 20 && layer != 23 && layer != 24
     }
 }

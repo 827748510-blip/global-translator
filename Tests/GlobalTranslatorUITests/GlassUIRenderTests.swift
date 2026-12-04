@@ -667,6 +667,86 @@ struct GlassUIRenderTests {
         #expect(extractedImg.size.width > 0 && extractedImg.size.height > 0)
     }
 
+    @Test
+    func regionSelectionCanvasRendersFrozenBackdropRightSideUp() throws {
+        let width = 200
+        let height = 100
+        let space = CGColorSpaceCreateDeviceRGB()
+        guard let srcCtx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            Issue.record("failed to build test CGContext")
+            return
+        }
+        // Bottom half blue (y = 0..<50), top half red (y = 50..<100) in AppKit lower-left coordinates.
+        srcCtx.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        srcCtx.fill(CGRect(x: 0, y: 0, width: width, height: height / 2))
+        srcCtx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        srcCtx.fill(CGRect(x: 0, y: height / 2, width: width, height: height / 2))
+        let backdrop = try #require(srcCtx.makeImage())
+
+        let frame = CGRect(origin: .zero, size: CGSize(width: width, height: height))
+        let window = NSWindow(
+            contentRect: frame,
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        let canvas = RegionSelectionCanvas(frame: frame)
+        window.contentView = canvas
+        canvas.frozenBackdropScale = 1
+        canvas.frozenBackdropImage = backdrop
+        canvas.selectionRectInScreen = window.convertToScreen(frame)
+        canvas.layoutSubtreeIfNeeded()
+
+        let rep = try #require(canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds))
+        canvas.cacheDisplay(in: canvas.bounds, to: rep)
+        let renderedCG = try #require(rep.cgImage)
+
+        // Sample right-of-center to avoid the top-left dimension badge (`width x height`).
+        let topSample = try #require(renderedCG.cropping(to: CGRect(x: 260, y: 20, width: 20, height: 10)))
+        let bottomSample = try #require(renderedCG.cropping(to: CGRect(x: 260, y: renderedCG.height - 30, width: 20, height: 10)))
+
+        func meanRGB(_ cg: CGImage) throws -> (r: Double, g: Double, b: Double) {
+            let w = cg.width
+            let h = cg.height
+            var pixels = [UInt8](repeating: 0, count: w * h * 4)
+            let ok = pixels.withUnsafeMutableBytes { buf -> Bool in
+                guard let c = CGContext(
+                    data: buf.baseAddress,
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 8,
+                    bytesPerRow: w * 4,
+                    space: space,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return false }
+                c.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            try #require(ok)
+            var rSum = 0.0, gSum = 0.0, bSum = 0.0
+            for idx in stride(from: 0, to: pixels.count, by: 4) {
+                rSum += Double(pixels[idx])
+                gSum += Double(pixels[idx + 1])
+                bSum += Double(pixels[idx + 2])
+            }
+            let count = Double(w * h)
+            return (rSum / count, gSum / count, bSum / count)
+        }
+
+        let topRGB = try meanRGB(topSample)
+        let bottomRGB = try meanRGB(bottomSample)
+        #expect(topRGB.r > 180 && topRGB.r > topRGB.b + 120, "topRGB=\(topRGB) bottomRGB=\(bottomRGB) size=\(renderedCG.width)x\(renderedCG.height)")
+        #expect(bottomRGB.b > 180 && bottomRGB.b > bottomRGB.r + 120, "topRGB=\(topRGB) bottomRGB=\(bottomRGB) size=\(renderedCG.width)x\(renderedCG.height)")
+    }
+
     private static func collectSurfaceFrames(in root: NSView, prefix: String) -> [String: [CGRect]] {
         var frames: [String: [CGRect]] = [:]
         func walk(_ view: NSView, depth: Int) {

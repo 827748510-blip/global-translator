@@ -690,10 +690,21 @@ final class FakeRegionSelector: RegionSelectionPresenting {
     var selectCount = 0
     var cancelCount = 0
     var isSelecting = false
+    private(set) var lastFrozenDisplaysCount = 0
+    var onSelect: (() -> Void)?
 
     func selectRegion() async -> RegionSelectionOutcome {
         selectCount += 1
+        onSelect?()
         return result
+    }
+
+    func selectRegion(
+        frozenDisplays: [FrozenDisplaySnapshot],
+        windowCandidates _: [ScreenshotWindowCandidate]?
+    ) async -> RegionSelectionOutcome {
+        lastFrozenDisplaysCount = frozenDisplays.count
+        return await selectRegion()
     }
 
     func cancel() {
@@ -704,10 +715,18 @@ final class FakeRegionSelector: RegionSelectionPresenting {
 final class FakeRegionCapturer: RegionScreenCapturing, @unchecked Sendable {
     var image: CGImage?
     var error: Error?
+    var frozenDisplays: [FrozenDisplaySnapshot] = []
     private(set) var rects: [CGRect] = []
+    private(set) var freezeCallCount = 0
 
     init(image: CGImage? = makeSolidTestImage()) {
         self.image = image
+    }
+
+    func captureFrozenDisplays() async throws -> [FrozenDisplaySnapshot] {
+        freezeCallCount += 1
+        if let error { throw error }
+        return frozenDisplays
     }
 
     func capture(rect: CGRect) async throws -> CGImage {

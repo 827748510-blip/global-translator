@@ -4,7 +4,26 @@ import Foundation
 import os
 import ScreenCaptureKit
 
-enum RegionCaptureFallback {
+public struct FrozenDisplaySnapshot: @unchecked Sendable {
+    public let displayID: CGDirectDisplayID
+    public let screenFrame: CGRect
+    public let scale: CGFloat
+    public let image: CGImage
+
+    public init(
+        displayID: CGDirectDisplayID,
+        screenFrame: CGRect,
+        scale: CGFloat,
+        image: CGImage
+    ) {
+        self.displayID = displayID
+        self.screenFrame = screenFrame
+        self.scale = scale
+        self.image = image
+    }
+}
+
+public enum RegionCaptureFallback {
     /// Crops only when ScreenCaptureKit returned a full-display buffer for a
     /// smaller `sourceRect`. Pixel vs point sizes must not be mixed (Retina).
     static func croppedIfFullDisplay(
@@ -27,15 +46,48 @@ enum RegionCaptureFallback {
         )
         return CGImageUtilities.crop(image, rectInLowerLeftPixels: crop) ?? image
     }
+
+    public static func cropFromFrozenDisplays(
+        _ snapshots: [FrozenDisplaySnapshot],
+        rect: CGRect
+    ) -> CGImage? {
+        guard ScreenshotTranslateSupport.isUsableRegion(rect), !snapshots.isEmpty else {
+            return nil
+        }
+        let midpoint = CGPoint(x: rect.midX, y: rect.midY)
+        let owning = snapshots.first(where: { $0.screenFrame.contains(midpoint) })
+            ?? snapshots.max(by: { lhs, rhs in
+                let lInt = lhs.screenFrame.intersection(rect)
+                let rInt = rhs.screenFrame.intersection(rect)
+                let lArea = (lInt.isNull || lInt.isEmpty) ? 0 : lInt.width * lInt.height
+                let rArea = (rInt.isNull || rInt.isEmpty) ? 0 : rInt.width * rInt.height
+                return lArea < rArea
+            })
+        guard let owning else { return nil }
+        let intersection = owning.screenFrame.intersection(rect)
+        guard !intersection.isNull, !intersection.isEmpty else { return nil }
+        let imageSize = CGSize(width: owning.image.width, height: owning.image.height)
+        let crop = RegionCaptureGeometry.imageCropRect(
+            selection: rect,
+            screenFrame: owning.screenFrame,
+            imageSize: imageSize
+        )
+        guard !crop.isNull, !crop.isEmpty, crop.width >= 1, crop.height >= 1 else {
+            return nil
+        }
+        return CGImageUtilities.crop(owning.image, rectInLowerLeftPixels: crop)
+    }
 }
 
 public protocol RegionScreenCapturing: Sendable {
     func prewarm() async
     func capture(rect: CGRect) async throws -> CGImage
+    func captureFrozenDisplays() async throws -> [FrozenDisplaySnapshot]
 }
 
 public extension RegionScreenCapturing {
     func prewarm() async {}
+    func captureFrozenDisplays() async throws -> [FrozenDisplaySnapshot] { [] }
 }
 
 public struct NullRegionCapturer: RegionScreenCapturing {
@@ -61,7 +113,13 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         var refreshedAt: TimeInterval = -.infinity
     }
 
-    private static let displayCacheTTLSeconds: TimeInterval = 5.0
+    private struct DisplayTarget: Sendable {
+        let displayID: CGDirectDisplayID
+        let frame: CGRect
+        let scale: CGFloat
+    }
+
+    private static let displayCacheTTLSeconds: TimeInterval = 30.0
 
     public let maximumDimension: Int
     private let permissions: any PermissionControlling
@@ -87,6 +145,106 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         } catch {
             // Best-effort warmup during user drag; capture() surfaces any real errors.
             _ = error
+        }
+    }
+
+    public func captureFrozenDisplays() async throws -> [FrozenDisplaySnapshot] {
+        try permissions.snapshot.validateCapture(source: .visionOCR)
+        let targets: [DisplayTarget] = await MainActor.run {
+            NSScreen.screens.map { screen in
+                DisplayTarget(
+                    displayID: Self.displayID(of: screen),
+                    frame: screen.frame,
+                    scale: max(screen.backingScaleFactor, 1)
+                )
+            }
+        }
+        guard !targets.isEmpty else { return [] }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let initialCache = displayCacheLock.withLock { state -> (displays: [CGDirectDisplayID: SendableDisplay], ownApp: SendableRunningApplication?, isFresh: Bool) in
+            let isFresh = !state.displaysByID.isEmpty && (now - state.refreshedAt <= Self.displayCacheTTLSeconds)
+            return (state.displaysByID, state.ownApplication, isFresh)
+        }
+
+        let hasAllTargets = initialCache.isFresh && targets.allSatisfy { initialCache.displays[$0.displayID] != nil }
+        let usedCache = hasAllTargets
+        let displayMap: [CGDirectDisplayID: SendableDisplay]
+        let ownApp: SendableRunningApplication?
+        if hasAllTargets {
+            displayMap = initialCache.displays
+            ownApp = initialCache.ownApp
+        } else {
+            let refreshed = try await refreshDisplayMap()
+            displayMap = refreshed.displays
+            ownApp = refreshed.ownApp
+        }
+
+        let snapshots: [FrozenDisplaySnapshot]
+        do {
+            snapshots = try await captureSnapshots(
+                for: targets,
+                displayMap: displayMap,
+                ownApplication: ownApp
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch CaptureError.protected(let reason) {
+            throw CaptureError.protected(reason)
+        } catch {
+            guard usedCache else { throw error }
+            invalidateDisplayCache()
+            let refreshed = try await refreshDisplayMap()
+            snapshots = try await captureSnapshots(
+                for: targets,
+                displayMap: refreshed.displays,
+                ownApplication: refreshed.ownApp
+            )
+        }
+        try permissions.snapshot.validateCapture(source: .visionOCR)
+        return snapshots
+    }
+
+    private func captureSnapshots(
+        for targets: [DisplayTarget],
+        displayMap: [CGDirectDisplayID: SendableDisplay],
+        ownApplication: SendableRunningApplication?
+    ) async throws -> [FrozenDisplaySnapshot] {
+        let maxFrozenDimension = max(maximumDimension, 6_144)
+        return try await withThrowingTaskGroup(of: FrozenDisplaySnapshot.self) { group in
+            for target in targets {
+                guard let displayBox = displayMap[target.displayID] else {
+                    throw CaptureError.captureFailed
+                }
+                group.addTask { [self] in
+                    let pixelSize = CGSize(
+                        width: max(1, Int((target.frame.width * target.scale).rounded())),
+                        height: max(1, Int((target.frame.height * target.scale).rounded()))
+                    )
+                    let targetSize = ScreenCaptureKitWindowCapturer.outputSize(
+                        for: pixelSize,
+                        maximumDimension: maxFrozenDimension
+                    )
+                    let image = try await self.captureFromDisplay(
+                        displayBox.value,
+                        excludingOwnApplication: ownApplication?.value,
+                        sourceRect: CGRect(origin: .zero, size: target.frame.size),
+                        targetSize: targetSize
+                    )
+                    return FrozenDisplaySnapshot(
+                        displayID: target.displayID,
+                        screenFrame: target.frame,
+                        scale: target.scale,
+                        image: image
+                    )
+                }
+            }
+            var collected: [FrozenDisplaySnapshot] = []
+            collected.reserveCapacity(targets.count)
+            for try await snapshot in group {
+                collected.append(snapshot)
+            }
+            return collected
         }
     }
 
