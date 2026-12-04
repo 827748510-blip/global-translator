@@ -358,4 +358,159 @@ struct RegionSelectionOverlayTests {
         overlay.confirmSelectionForTesting(action: .translate)
         _ = await selection.value
     }
+
+    @Test
+    func doubleClickInsideSelectionCopiesScreenshotAcrossIdleAndShapeTools() async throws {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+
+        // 1. Idle (.none) tool: double-click inside selection copies without jitter shift.
+        let overlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [] }
+        )
+        let idleSelection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        defer { overlay.cancel() }
+        try await waitUntil { overlay.isSelecting }
+
+        let selStart = CGPoint(x: primary.frame.minX + 100, y: primary.frame.minY + 100)
+        let selEnd = CGPoint(x: primary.frame.minX + 420, y: primary.frame.minY + 340)
+        let expectedRect = CGRect(x: selStart.x, y: selStart.y, width: 320, height: 240)
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+        #expect(overlay.isEditingSelectionForTesting)
+
+        let insideCenter = CGPoint(x: expectedRect.midX, y: expectedRect.midY)
+        overlay.handlePointerForTesting(.down, at: insideCenter, clickCount: 1)
+        overlay.handlePointerForTesting(.up, at: insideCenter, clickCount: 1)
+        overlay.handlePointerForTesting(.down, at: insideCenter, clickCount: 2)
+        overlay.handlePointerForTesting(.dragged, at: CGPoint(x: insideCenter.x + 2, y: insideCenter.y - 2), clickCount: 1)
+        overlay.handlePointerForTesting(.up, at: CGPoint(x: insideCenter.x + 2, y: insideCenter.y - 2), clickCount: 1)
+
+        guard case .completed(let idleResult) = await idleSelection.value else {
+            Issue.record("expected idle double-click to complete selection")
+            return
+        }
+        #expect(idleResult.action == .copyImage)
+        #expect(idleResult.rect == expectedRect)
+
+        // 2. Active .rectangle tool: draw one box, then double-click copies annotated result.
+        let rectSelection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        try await waitUntil { overlay.isSelecting }
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+        overlay.selectToolForTesting(.rectangle)
+        overlay.handlePointerForTesting(.down, at: CGPoint(x: selStart.x + 20, y: selStart.y + 20))
+        overlay.handlePointerForTesting(.dragged, at: CGPoint(x: selStart.x + 110, y: selStart.y + 90))
+        overlay.handlePointerForTesting(.up, at: CGPoint(x: selStart.x + 110, y: selStart.y + 90))
+        #expect(overlay.annotationsCountForTesting == 1)
+
+        overlay.handlePointerForTesting(.down, at: insideCenter, clickCount: 2)
+        overlay.handlePointerForTesting(.up, at: insideCenter, clickCount: 1)
+        guard case .completed(let rectResult) = await rectSelection.value else {
+            Issue.record("expected rectangle double-click to copy")
+            return
+        }
+        #expect(rectResult.action == .copyImage)
+        #expect(rectResult.annotations.count == 1)
+
+        // 3. Active .arrow tool: double-click inside selection copies screenshot.
+        let arrowSelection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        try await waitUntil { overlay.isSelecting }
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+        overlay.selectToolForTesting(.arrow)
+        overlay.handlePointerForTesting(.down, at: insideCenter, clickCount: 2)
+        overlay.handlePointerForTesting(.up, at: insideCenter, clickCount: 1)
+        guard case .completed(let arrowResult) = await arrowSelection.value else {
+            Issue.record("expected arrow double-click to copy")
+            return
+        }
+        #expect(arrowResult.action == .copyImage)
+
+        // 4. Double-clicking a detected window directly from .picking snaps and copies.
+        let windowFrame = CGRect(x: primary.frame.minX + 140, y: primary.frame.minY + 140, width: 300, height: 200)
+        let candidate = ScreenshotWindowCandidate(windowID: 88, ownerPID: 501, frame: windowFrame)
+        let windowOverlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [candidate] }
+        )
+        let windowTask = Task { @MainActor in
+            await windowOverlay.selectRegion()
+        }
+        defer { windowOverlay.cancel() }
+        try await waitUntil { windowOverlay.isSelecting }
+
+        let windowCenter = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+        windowOverlay.handleHoverForTesting(at: windowCenter)
+        windowOverlay.handlePointerForTesting(.down, at: windowCenter, clickCount: 1)
+        windowOverlay.handlePointerForTesting(.up, at: windowCenter, clickCount: 1)
+        #expect(windowOverlay.isEditingSelectionForTesting)
+        windowOverlay.handlePointerForTesting(.down, at: windowCenter, clickCount: 2)
+        windowOverlay.handlePointerForTesting(.up, at: windowCenter, clickCount: 1)
+        guard case .completed(let windowResult) = await windowTask.value else {
+            Issue.record("expected window double-click to copy")
+            return
+        }
+        #expect(windowResult.action == .copyImage)
+        #expect(windowResult.rect == windowFrame)
+    }
+
+    @Test
+    func doubleClickOnTextAnnotationOrResizeHandleDoesNotCopy() async throws {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        let overlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [] }
+        )
+        let textTask = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        defer { overlay.cancel() }
+        try await waitUntil { overlay.isSelecting }
+
+        let selStart = CGPoint(x: primary.frame.minX + 100, y: primary.frame.minY + 100)
+        let selEnd = CGPoint(x: primary.frame.minX + 420, y: primary.frame.minY + 340)
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+
+        let textAnchor = CGPoint(x: selStart.x + 40, y: selStart.y + 180)
+        overlay.addTextAnnotationForTesting("备注测试", at: textAnchor)
+        let textBadgeCenter = CGPoint(x: textAnchor.x + 12, y: textAnchor.y - 10)
+        overlay.handlePointerForTesting(.down, at: textBadgeCenter, clickCount: 2)
+        overlay.handlePointerForTesting(.up, at: textBadgeCenter, clickCount: 1)
+        #expect(overlay.isSelecting)
+        #expect(overlay.isEditingTextForTesting)
+
+        overlay.cancel()
+        _ = await textTask.value
+
+        let handleTask = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        try await waitUntil { overlay.isSelecting }
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+
+        let topLeftHandle = CGPoint(x: selStart.x, y: selEnd.y)
+        overlay.handlePointerForTesting(.down, at: topLeftHandle, clickCount: 2)
+        overlay.handlePointerForTesting(.up, at: topLeftHandle, clickCount: 1)
+        #expect(overlay.isSelecting)
+        #expect(overlay.isEditingSelectionForTesting)
+
+        overlay.cancel()
+        _ = await handleTask.value
+    }
 }
