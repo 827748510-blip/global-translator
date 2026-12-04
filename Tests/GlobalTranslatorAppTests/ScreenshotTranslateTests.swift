@@ -1072,6 +1072,60 @@ struct ScreenshotTranslateControllerTests {
         #expect(copiedTexts.withLock { $0.isEmpty })
         #expect(popover.currentContent?.displayTranslation == ScreenshotTranslateSupport.ocrEmptyCopy)
     }
+
+    @Test
+    func hotkeyFreezesDisplaysBeforeOverlayAndCropsFromFrozenSnapshotWithoutLiveRecapture() async throws {
+        let fullFrozen = try #require(makeSolidTestImage(width: 800, height: 600))
+        let snapshot = FrozenDisplaySnapshot(
+            displayID: 77,
+            screenFrame: CGRect(x: 0, y: 0, width: 400, height: 300),
+            scale: 2,
+            image: fullFrozen
+        )
+        let capturer = FakeRegionCapturer()
+        capturer.frozenDisplays = [snapshot]
+
+        let selector = FakeRegionSelector()
+        selector.result = .completed(
+            ScreenshotSelectionResult(
+                rect: CGRect(x: 50, y: 60, width: 120, height: 90),
+                annotations: [],
+                action: .translate
+            )
+        )
+        let freezeCountAtSelect = OSAllocatedUnfairLock<Int>(initialState: 0)
+        selector.onSelect = {
+            freezeCountAtSelect.withLock { $0 = capturer.freezeCallCount }
+        }
+
+        let ocr = FakeRegionOCR()
+        ocr.text = "Chrome popup text"
+        let popover = FakeSelectionPopover()
+        let translator = StubSelectionTranslator()
+        translator.result = "浏览器弹窗文字"
+
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: capturer,
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: RecordingLogger(),
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { translator },
+            backendReadiness: { .ready }
+        )
+        controller.handleHotkey()
+
+        try await waitUntil { popover.currentContent?.status == .translated }
+        #expect(freezeCountAtSelect.withLock { $0 } == 1)
+        #expect(capturer.freezeCallCount == 1)
+        #expect(selector.lastFrozenDisplaysCount == 1)
+        #expect(capturer.rects.isEmpty)
+        let cropped = try #require(ocr.lastImage)
+        #expect(cropped.width == 240)
+        #expect(cropped.height == 180)
+    }
 }
 
 @MainActor

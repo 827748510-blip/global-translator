@@ -7,7 +7,20 @@ import GlobalTranslatorCore
 public protocol RegionSelectionPresenting: AnyObject {
     var isSelecting: Bool { get }
     func selectRegion() async -> RegionSelectionOutcome
+    func selectRegion(
+        frozenDisplays: [FrozenDisplaySnapshot],
+        windowCandidates: [ScreenshotWindowCandidate]?
+    ) async -> RegionSelectionOutcome
     func cancel()
+}
+
+public extension RegionSelectionPresenting {
+    func selectRegion(
+        frozenDisplays _: [FrozenDisplaySnapshot],
+        windowCandidates _: [ScreenshotWindowCandidate]?
+    ) async -> RegionSelectionOutcome {
+        await selectRegion()
+    }
 }
 
 @MainActor
@@ -247,6 +260,7 @@ private final class InlineAnnotationEditorBox {
 }
 
 final class RegionSelectionCanvas: NSView {
+    private let backdropLayer = CALayer()
     private let dimLayer = CAShapeLayer()
     private let outerBorderLayer = CAShapeLayer()
     private let innerBorderLayer = CAShapeLayer()
@@ -261,6 +275,19 @@ final class RegionSelectionCanvas: NSView {
     private var lastRenderedEditingMode: Bool = false
     private var lastRenderedToolbarFrame: CGRect?
     private var lastRenderedBounds: CGRect = .zero
+
+    var frozenBackdropScale: CGFloat = 2
+    var frozenBackdropImage: CGImage? {
+        didSet {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            backdropLayer.contentsScale = max(frozenBackdropScale, 1)
+            backdropLayer.contents = frozenBackdropImage
+            backdropLayer.frame = bounds
+            backdropLayer.isHidden = frozenBackdropImage == nil
+            CATransaction.commit()
+        }
+    }
 
     var selectionRectInScreen: CGRect = .zero {
         didSet {
@@ -307,6 +334,17 @@ final class RegionSelectionCanvas: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         guard let rootLayer = layer else { return }
+
+        let disabledActions: [String: CAAction] = [
+            "contents": NSNull(),
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "hidden": NSNull()
+        ]
+        backdropLayer.actions = disabledActions
+        backdropLayer.contentsGravity = .resize
+        backdropLayer.isHidden = true
+        rootLayer.addSublayer(backdropLayer)
 
         dimLayer.fillRule = .evenOdd
         dimLayer.fillColor = NSColor.black.withAlphaComponent(0.4).cgColor
@@ -426,6 +464,7 @@ final class RegionSelectionCanvas: NSView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
+        backdropLayer.frame = bounds
         dimLayer.frame = bounds
         let dimPath = CGMutablePath()
         dimPath.addRect(bounds)
@@ -580,10 +619,20 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
     }
 
     public func selectRegion() async -> RegionSelectionOutcome {
+        await selectRegion(frozenDisplays: [], windowCandidates: nil)
+    }
+
+    public func selectRegion(
+        frozenDisplays: [FrozenDisplaySnapshot],
+        windowCandidates preCapturedWindowCandidates: [ScreenshotWindowCandidate]?
+    ) async -> RegionSelectionOutcome {
         cancel()
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
-            showOverlay()
+            showOverlay(
+                frozenDisplays: frozenDisplays,
+                preCapturedWindowCandidates: preCapturedWindowCandidates
+            )
         }
     }
 
@@ -682,17 +731,23 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
 
     // MARK: - Overlay Lifecycle
 
-    private func showOverlay() {
+    private func showOverlay(
+        frozenDisplays: [FrozenDisplaySnapshot],
+        preCapturedWindowCandidates: [ScreenshotWindowCandidate]?
+    ) {
         resetEditingState()
         phase = .picking
         let screens = screensProvider()
         let screenFrames = screens.map(\.frame)
-        windowCandidates = windowCandidatesProvider()
+        windowCandidates = preCapturedWindowCandidates ?? windowCandidatesProvider()
         let mouseLocation = NSEvent.mouseLocation
 
         if screenFrames == cachedScreenFrames, panels.count == screens.count, !panels.isEmpty {
             var keyPanel: RegionSelectionPanel?
             for (index, panel) in panels.enumerated() {
+                let matchedSnapshot = matchingFrozenSnapshot(for: screens[index], in: frozenDisplays)
+                canvases[index].frozenBackdropScale = matchedSnapshot?.scale ?? max(screens[index].backingScaleFactor, 1)
+                canvases[index].frozenBackdropImage = matchedSnapshot?.image
                 canvases[index].selectionRectInScreen = .zero
                 canvases[index].hoveredWindowRectInScreen = nil
                 canvases[index].isEditingMode = false
@@ -723,6 +778,9 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                 }
                 let canvas = RegionSelectionCanvas(frame: CGRect(origin: .zero, size: screen.frame.size))
                 canvas.autoresizingMask = [.width, .height]
+                let matchedSnapshot = matchingFrozenSnapshot(for: screen, in: frozenDisplays)
+                canvas.frozenBackdropScale = matchedSnapshot?.scale ?? max(screen.backingScaleFactor, 1)
+                canvas.frozenBackdropImage = matchedSnapshot?.image
                 let hosting = NSHostingView(rootView: RegionSelectionHintView(
                     state: hintState,
                     onCancel: { [weak self] in
@@ -1691,10 +1749,24 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         phase = .idle
     }
 
+    private func matchingFrozenSnapshot(
+        for screen: NSScreen,
+        in snapshots: [FrozenDisplaySnapshot]
+    ) -> FrozenDisplaySnapshot? {
+        guard !snapshots.isEmpty else { return nil }
+        let displayID = ScreenCaptureKitRegionCapturer.displayID(of: screen)
+        if displayID != 0,
+           let byID = snapshots.first(where: { $0.displayID == displayID }) {
+            return byID
+        }
+        return snapshots.first(where: { $0.screenFrame == screen.frame })
+    }
+
     private func hideOverlay() {
         stopMonitors()
         resetEditingState()
         for canvas in canvases {
+            canvas.frozenBackdropImage = nil
             canvas.selectionRectInScreen = .zero
             canvas.hoveredWindowRectInScreen = nil
             canvas.isEditingMode = false

@@ -201,7 +201,7 @@ public final class ScreenshotTranslateController {
     }
 
     public func completeSelectionForTesting(_ outcome: RegionSelectionOutcome) async {
-        await process(outcome, capture: captureGeneration)
+        await process(outcome, frozenDisplays: [], capture: captureGeneration)
     }
 
     private func retryCurrent() {
@@ -240,21 +240,48 @@ public final class ScreenshotTranslateController {
                 return
             }
         }
-        let prewarmTask = Task { [capturer] in
-            await capturer.prewarm()
+        // 在任何遮罩窗口弹出与抢占焦点之前，先定格屏幕画面与实时窗口列表，
+        // 确保 Chrome 扩展弹窗、右键菜单、悬停气泡等二级浮窗不会因失焦而消失。
+        let preCapturedWindows = ScreenshotWindowDetector.onScreenWindows(
+            primaryDisplayFrame: NSScreen.screens.first?.frame
+        )
+        let frozenDisplays: [FrozenDisplaySnapshot]
+        do {
+            let captured = try await capturer.captureFrozenDisplays()
+            frozenDisplays = captured
+        } catch is CancellationError {
+            return
+        } catch CaptureError.protected {
+            logger.event("screenshot_protected_blocked", fields: [:])
+            popover.dismiss()
+            return
+        } catch {
+            frozenDisplays = []
         }
-        defer { prewarmTask.cancel() }
-        let outcome = await selector.selectRegion()
+        guard !Task.isCancelled, isCurrent(capture) else { return }
+        guard !isCaptureProtected() else {
+            logger.event("screenshot_protected_blocked", fields: [:])
+            popover.dismiss()
+            return
+        }
+        let outcome = await selector.selectRegion(
+            frozenDisplays: frozenDisplays,
+            windowCandidates: preCapturedWindows
+        )
         guard !Task.isCancelled else { return }
         guard !isCaptureProtected() else {
             logger.event("screenshot_protected_blocked", fields: [:])
             popover.dismiss()
             return
         }
-        await process(outcome, capture: capture)
+        await process(outcome, frozenDisplays: frozenDisplays, capture: capture)
     }
 
-    private func process(_ outcome: RegionSelectionOutcome, capture: UInt64) async {
+    private func process(
+        _ outcome: RegionSelectionOutcome,
+        frozenDisplays: [FrozenDisplaySnapshot],
+        capture: UInt64
+    ) async {
         guard !Task.isCancelled, isCurrent(capture) else { return }
         guard !isCaptureProtected() else {
             logger.event("screenshot_protected_blocked", fields: [:])
@@ -266,11 +293,15 @@ public final class ScreenshotTranslateController {
             logger.event("screenshot_cancelled", fields: [:])
             return
         case .completed(let result):
-            await process(result: result, capture: capture)
+            await process(result: result, frozenDisplays: frozenDisplays, capture: capture)
         }
     }
 
-    private func process(result: ScreenshotSelectionResult, capture: UInt64) async {
+    private func process(
+        result: ScreenshotSelectionResult,
+        frozenDisplays: [FrozenDisplaySnapshot],
+        capture: UInt64
+    ) async {
         let rect = result.rect
         guard !Task.isCancelled, isCurrent(capture) else { return }
         guard !isCaptureProtected() else {
@@ -289,23 +320,27 @@ public final class ScreenshotTranslateController {
         }
         let pipelineStartedAt = ProcessInfo.processInfo.systemUptime
         let cleanImage: CGImage
-        do {
-            cleanImage = try await capturer.capture(rect: rect)
-            try Task.checkCancellation()
-        } catch is CancellationError {
-            return
-        } catch CaptureError.protected {
-            logger.event("screenshot_protected_blocked", fields: [:])
-            popover.dismiss()
-            return
-        } catch {
-            logger.event("screenshot_capture_failed", fields: ["status": "error"])
-            presentFailure(
-                original: "",
-                message: ScreenshotTranslateSupport.captureFailedCopy,
-                screenFrame: rect
-            )
-            return
+        if let croppedFrozen = RegionCaptureFallback.cropFromFrozenDisplays(frozenDisplays, rect: rect) {
+            cleanImage = croppedFrozen
+        } else {
+            do {
+                cleanImage = try await capturer.capture(rect: rect)
+                try Task.checkCancellation()
+            } catch is CancellationError {
+                return
+            } catch CaptureError.protected {
+                logger.event("screenshot_protected_blocked", fields: [:])
+                popover.dismiss()
+                return
+            } catch {
+                logger.event("screenshot_capture_failed", fields: ["status": "error"])
+                presentFailure(
+                    original: "",
+                    message: ScreenshotTranslateSupport.captureFailedCopy,
+                    screenFrame: rect
+                )
+                return
+            }
         }
         let captureMS = Self.elapsedMilliseconds(since: pipelineStartedAt)
         guard isCurrent(capture) else { return }
