@@ -593,6 +593,7 @@ struct GlassUIRenderTests {
             onCancel: {},
             onSave: {},
             onCopy: {},
+            onExtractText: {},
             onTranslate: {}
         )
         let compactLight = try Self.renderHostingView(compactView, appearance: .aqua)
@@ -614,6 +615,7 @@ struct GlassUIRenderTests {
             onCancel: {},
             onSave: {},
             onCopy: {},
+            onExtractText: {},
             onTranslate: {}
         )
         let expandedDark = try Self.renderHostingView(
@@ -635,6 +637,7 @@ struct GlassUIRenderTests {
             onCancel: {},
             onSave: {},
             onCopy: {},
+            onExtractText: {},
             onTranslate: {}
         )
         let reducedLight = try Self.renderHostingView(reducedLightView, appearance: .aqua)
@@ -642,6 +645,26 @@ struct GlassUIRenderTests {
         let avgLuminance = try Self.averageLuminance(of: reducedLight)
         // Must render as a bright light-mode panel surface, never a black-on-black box.
         #expect(avgLuminance > 0.55)
+
+        let extractedPopover = SelectionTranslatePopoverView(
+            content: .extractedText(
+                "第 1 行提取文字\nhttps://example.com/v2.0",
+                screenFrame: .zero,
+                clipboardHint: ScreenshotTranslateSupport.extractedTextCopiedHint
+            ),
+            chrome: SelectionPopoverChrome()
+        )
+        let host = NSHostingView(rootView: extractedPopover)
+        let fitting = host.fittingSize
+        host.frame = CGRect(origin: .zero, size: fitting)
+        host.layoutSubtreeIfNeeded()
+        let actionFrames = Self.collectSurfaceFrames(in: host, prefix: SelectionActionSurface.identifierPrefix)
+        #expect(actionFrames["translate"]?.count == 1)
+        #expect(actionFrames["copy"]?.count == 1)
+        #expect(actionFrames["copyOriginal"] == nil)
+        #expect(actionFrames["optimize"] == nil)
+        let extractedImg = try Self.renderHostingView(extractedPopover, appearance: .aqua)
+        #expect(extractedImg.size.width > 0 && extractedImg.size.height > 0)
     }
 
     private static func collectSurfaceFrames(in root: NSView, prefix: String) -> [String: [CGRect]] {

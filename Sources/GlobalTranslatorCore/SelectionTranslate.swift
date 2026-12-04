@@ -259,6 +259,7 @@ public enum SelectionPopoverStatus: Equatable, Sendable {
     case loading
     case optimizing
     case translated
+    case extractedText
     case optimized
     case alreadyChinese
     case noTranslationNeeded
@@ -371,7 +372,7 @@ public struct SelectionPopoverContent: Equatable, Sendable {
             return translation.isEmpty ? "翻译失败" : translation
         case .translated:
             return Self.translatedDisplay(translation, sourceWasTruncated: sourceWasTruncated)
-        case .optimized:
+        case .extractedText, .optimized:
             return translation
         }
     }
@@ -385,7 +386,7 @@ public struct SelectionPopoverContent: Equatable, Sendable {
 
     public var allowsCopy: Bool {
         switch status {
-        case .translated, .alreadyChinese, .noTranslationNeeded, .optimized:
+        case .translated, .extractedText, .alreadyChinese, .noTranslationNeeded, .optimized:
             return !copyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .loading, .optimizing, .unavailable, .failed:
             return false
@@ -405,13 +406,13 @@ public struct SelectionPopoverContent: Equatable, Sendable {
     }
 
     /// 截图翻译识别出原文后，允许一键复制完整 OCR 原文（非截断预览）。
-    /// 当状态为「无需翻译 / 已是中文」时，主按钮 `copyText` 本身就是原文，不重复显示两个按钮。
+    /// 当状态为「无需翻译 / 已是中文 / 提取文字」时，主按钮 `copyText` 本身就是原文，不重复显示两个按钮。
     public var allowsCopyOriginal: Bool {
         guard isScreenshotResult, !originalCopyText.isEmpty else { return false }
         switch status {
         case .translated, .loading, .failed:
             return true
-        case .alreadyChinese, .noTranslationNeeded, .optimizing, .optimized, .unavailable:
+        case .extractedText, .alreadyChinese, .noTranslationNeeded, .optimizing, .optimized, .unavailable:
             return false
         }
     }
@@ -475,6 +476,24 @@ public struct SelectionPopoverContent: Equatable, Sendable {
             status: .translated,
             screenFrame: screenFrame,
             sourceWasTruncated: sourceWasTruncated
+        )
+    }
+
+    public static func extractedText(
+        _ text: String,
+        screenFrame: CGRect,
+        clipboardHint: String? = nil
+    ) -> SelectionPopoverContent {
+        SelectionPopoverContent(
+            original: text,
+            originalPreview: "",
+            translation: text,
+            status: .extractedText,
+            screenFrame: screenFrame,
+            allowsPromptOptimize: false,
+            allowsRetranslate: true,
+            clipboardHint: clipboardHint,
+            isScreenshotResult: true
         )
     }
 

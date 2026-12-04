@@ -258,6 +258,21 @@ struct ScreenshotTranslateCoreTests {
         )
         #expect(withOptimize.showsOptimizeAction)
         #expect(!withOptimize.allowsCopyOriginal)
+
+        let extracted = SelectionPopoverContent.extractedText(
+            "https://example.com\n提取出的多行文字",
+            screenFrame: CGRect(x: 10, y: 20, width: 100, height: 60),
+            clipboardHint: ScreenshotTranslateSupport.extractedTextCopiedHint
+        )
+        #expect(extracted.status == .extractedText)
+        #expect(extracted.originalPreview.isEmpty)
+        #expect(extracted.displayTranslation == "https://example.com\n提取出的多行文字")
+        #expect(extracted.copyText == "https://example.com\n提取出的多行文字")
+        #expect(extracted.allowsCopy)
+        #expect(!extracted.allowsCopyOriginal)
+        #expect(extracted.showsTranslateAction)
+        #expect(!extracted.showsOptimizeAction)
+        #expect(extracted.secondaryHints == [ScreenshotTranslateSupport.extractedTextCopiedHint])
     }
 
     @Test

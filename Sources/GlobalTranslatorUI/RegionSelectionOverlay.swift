@@ -671,6 +671,15 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         confirmSelection(action: action)
     }
 
+    @discardableResult
+    public func handleKeyDownForTesting(
+        keyCode: UInt16 = 0,
+        modifiers: NSEvent.ModifierFlags = [],
+        characters: String
+    ) -> Bool {
+        handleLocalKeyDown(keyCode: keyCode, modifiers: modifiers, characters: characters)
+    }
+
     // MARK: - Overlay Lifecycle
 
     private func showOverlay() {
@@ -1186,6 +1195,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
             onCancel: { [weak self] in self?.finish(.cancelled) },
             onSave: { [weak self] in self?.confirmSelection(action: .saveImage) },
             onCopy: { [weak self] in self?.confirmSelection(action: .copyImage) },
+            onExtractText: { [weak self] in self?.confirmSelection(action: .extractText) },
             onTranslate: { [weak self] in self?.confirmSelection(action: .translate) }
         )
         let hosting = NSHostingView(rootView: view)
@@ -1437,6 +1447,9 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
             switch characters {
             case "z":
                 undoLastAnnotation()
+                return true
+            case "e":
+                confirmSelection(action: .extractText)
                 return true
             case "c":
                 confirmSelection(action: .copyImage)
