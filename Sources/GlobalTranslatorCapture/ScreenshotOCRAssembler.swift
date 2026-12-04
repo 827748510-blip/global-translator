@@ -99,20 +99,34 @@ public struct NullRegionOCR: RegionTextRecognizing {
 public final class RegionVisionOCRService: RegionTextRecognizing, @unchecked Sendable {
     public let recognizer: any VisionTextRecognizing
     public let lowConfidenceThreshold: Float
+    public let maximumDimension: Int
 
     public init(
         recognizer: any VisionTextRecognizing = VisionFrameworkRecognizer(
             recognitionLanguages: ScreenshotTranslateSupport.recognitionLanguages
         ),
-        lowConfidenceThreshold: Float = 0.65
+        lowConfidenceThreshold: Float = 0.65,
+        maximumDimension: Int = 2_560
     ) {
         self.recognizer = recognizer
         self.lowConfidenceThreshold = min(max(lowConfidenceThreshold, 0), 1)
+        self.maximumDimension = max(256, maximumDimension)
     }
 
     public func recognizeJoinedText(image: CGImage) async throws -> String {
-        let ocrImage = CGImageUtilities.downsample(image, maximumDimension: 1_600) ?? image
+        let ocrImage = CGImageUtilities.downsample(image, maximumDimension: maximumDimension) ?? image
         let observations = try await recognizer.recognize(image: ocrImage, level: .accurate)
-        return ScreenshotOCRAssembler.joinedText(from: observations)
+        let joined = ScreenshotOCRAssembler.joinedText(from: observations)
+        if !joined.isEmpty {
+            return joined
+        }
+        guard max(image.width, image.height) < 1_600,
+              image.width >= 8,
+              image.height >= 8,
+              let padded = CGImageUtilities.paddedForOCR(image) else {
+            return joined
+        }
+        let retryObservations = try await recognizer.recognize(image: padded, level: .accurate)
+        return ScreenshotOCRAssembler.joinedText(from: retryObservations)
     }
 }

@@ -581,6 +581,69 @@ struct GlassUIRenderTests {
         controller.dismiss()
     }
 
+    @Test
+    func screenshotAnnotationToolbarRendersAcrossModesAndReduceTransparency() throws {
+        let compactState = ScreenshotAnnotationToolbarState()
+        let compactView = ScreenshotAnnotationToolbarView(
+            state: compactState,
+            onSelectTool: { _ in },
+            onSelectColor: { _ in },
+            onUndo: {},
+            onClear: {},
+            onCancel: {},
+            onSave: {},
+            onCopy: {},
+            onTranslate: {}
+        )
+        let compactLight = try Self.renderHostingView(compactView, appearance: .aqua)
+        #expect(compactLight.size.width > 200)
+        #expect(compactLight.size.height >= 36)
+        try Self.writeDumpIfRequested(compactLight, named: "toolbar-compact-light.png")
+
+        let expandedState = ScreenshotAnnotationToolbarState()
+        expandedState.activeTool = .rectangle
+        expandedState.activeColor = .blue
+        expandedState.canUndo = true
+        expandedState.annotationCount = 2
+        let expandedView = ScreenshotAnnotationToolbarView(
+            state: expandedState,
+            onSelectTool: { _ in },
+            onSelectColor: { _ in },
+            onUndo: {},
+            onClear: {},
+            onCancel: {},
+            onSave: {},
+            onCopy: {},
+            onTranslate: {}
+        )
+        let expandedDark = try Self.renderHostingView(
+            Self.wallpaperPreviewCanvas(scheme: .dark) {
+                expandedView.colorScheme(.dark)
+            },
+            appearance: .darkAqua
+        )
+        #expect(expandedDark.size.width > compactLight.size.width)
+        try Self.writeDumpIfRequested(expandedDark, named: "toolbar-expanded-dark.png")
+
+        let reducedLightView = ScreenshotAnnotationToolbarView(
+            state: expandedState,
+            overrideReduceTransparency: true,
+            onSelectTool: { _ in },
+            onSelectColor: { _ in },
+            onUndo: {},
+            onClear: {},
+            onCancel: {},
+            onSave: {},
+            onCopy: {},
+            onTranslate: {}
+        )
+        let reducedLight = try Self.renderHostingView(reducedLightView, appearance: .aqua)
+        try Self.writeDumpIfRequested(reducedLight, named: "toolbar-reduced-light.png")
+        let avgLuminance = try Self.averageLuminance(of: reducedLight)
+        // Must render as a bright light-mode panel surface, never a black-on-black box.
+        #expect(avgLuminance > 0.55)
+    }
+
     private static func collectSurfaceFrames(in root: NSView, prefix: String) -> [String: [CGRect]] {
         var frames: [String: [CGRect]] = [:]
         func walk(_ view: NSView, depth: Int) {
@@ -671,5 +734,45 @@ struct GlassUIRenderTests {
         let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
         let data = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
         try data.write(to: dir.appendingPathComponent(name))
+    }
+
+    private static func writeDumpIfRequested(_ image: NSImage, named name: String) throws {
+        guard let dirPath = ProcessInfo.processInfo.environment["GT_RENDER_DUMP_DIR"],
+              !dirPath.isEmpty else { return }
+        let dir = URL(fileURLWithPath: dirPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let data = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
+        try data.write(to: dir.appendingPathComponent(name))
+    }
+
+    private static func averageLuminance(of image: NSImage) throws -> Double {
+        let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let w = max(1, cgImage.width)
+        let h = max(1, cgImage.height)
+        let space = CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = pixels.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(
+                data: buf.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        try #require(ok)
+        var sum = 0.0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let r = Double(pixels[i]) / 255.0
+            let g = Double(pixels[i + 1]) / 255.0
+            let b = Double(pixels[i + 2]) / 255.0
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        return sum / Double(w * h)
     }
 }

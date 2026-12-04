@@ -1,6 +1,8 @@
 import CoreGraphics
+import CoreML
 import Foundation
 import NaturalLanguage
+import os
 import Vision
 
 public enum OCRRecognitionLevel: String, Codable, Equatable, Sendable {
@@ -90,14 +92,114 @@ public final class VisionOCRService: VisionOCRProviding, @unchecked Sendable {
     }
 }
 
+public enum VisionE5RTCacheRepair {
+    public static func defaultCacheRoot(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        guard let bundleIdentifier = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleIdentifier.isEmpty,
+              let cachesURL = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return cachesURL
+            .appendingPathComponent(bundleIdentifier, isDirectory: true)
+            .appendingPathComponent("com.apple.e5rt.e5bundlecache", isDirectory: true)
+    }
+
+    public static func hasCorruptedBundle(in root: URL, fileManager: FileManager = .default) -> Bool {
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        guard let enumerator = fileManager.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        var outerBundles: [URL] = []
+        for case let url as URL in enumerator {
+            guard url.pathExtension == "bundle" else { continue }
+            let parentExt = url.deletingLastPathComponent().pathExtension
+            if parentExt != "bundle" {
+                outerBundles.append(url)
+                enumerator.skipDescendants()
+            }
+        }
+        for bundleURL in outerBundles {
+            if !containsRegularFile(in: bundleURL, fileManager: fileManager) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func containsRegularFile(in directory: URL, fileManager: FileManager) -> Bool {
+        guard let enumerator = fileManager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: []
+        ) else {
+            return false
+        }
+        for case let item as URL in enumerator {
+            let values = try? item.resourceValues(forKeys: [.isRegularFileKey])
+            if values?.isRegularFile == true {
+                return true
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    public static func repairIfCorrupted(in root: URL?, fileManager: FileManager = .default) -> Bool {
+        guard let root, hasCorruptedBundle(in: root, fileManager: fileManager) else {
+            return false
+        }
+        do {
+            try fileManager.removeItem(at: root)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    public static func purgeCache(in root: URL?, fileManager: FileManager = .default) -> Bool {
+        guard let root, fileManager.fileExists(atPath: root.path) else {
+            return false
+        }
+        do {
+            try fileManager.removeItem(at: root)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
 @available(macOS 14.0, *)
 public final class VisionFrameworkRecognizer: VisionTextRecognizing, @unchecked Sendable {
+    private enum ComputePreference {
+        case automatic
+        case gpu
+        case cpu
+    }
+
+    private struct FallbackState: Sendable {
+        var didCheckStartupCache = false
+        var preferNonANE = false
+    }
+
     private static let ocrQueue = DispatchQueue(
         label: "global-translator.vision-ocr",
         qos: .userInitiated,
         attributes: .concurrent
     )
     private static let ocrConcurrencyLimiter = DispatchSemaphore(value: 2)
+    private static let fallbackState = OSAllocatedUnfairLock(initialState: FallbackState())
 
     public let recognitionLanguages: [String]
 
@@ -108,40 +210,117 @@ public final class VisionFrameworkRecognizer: VisionTextRecognizing, @unchecked 
     public func recognize(image: CGImage, level: OCRRecognitionLevel) async throws -> [VisionTextObservation] {
         try Task.checkCancellation()
         let languages = recognitionLanguages
+        let sendableImage = SendableCGImage(image)
         return try await withCheckedThrowingContinuation { continuation in
             Self.ocrQueue.async {
                 Self.ocrConcurrencyLimiter.wait()
                 defer { Self.ocrConcurrencyLimiter.signal() }
                 autoreleasepool {
-                    do {
-                        var output: [VisionTextObservation] = []
-                        let request = VNRecognizeTextRequest { request, _ in
-                            guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
-                            output = observations.compactMap { observation in
-                                guard let candidate = observation.topCandidates(1).first else { return nil }
-                                return VisionTextObservation(
-                                    text: candidate.string,
-                                    boundingBox: observation.boundingBox,
-                                    confidence: candidate.confidence
-                                )
+                    let shouldCheckCache = Self.fallbackState.withLock { state -> Bool in
+                        if !state.didCheckStartupCache {
+                            state.didCheckStartupCache = true
+                            return true
+                        }
+                        return false
+                    }
+                    if shouldCheckCache {
+                        VisionE5RTCacheRepair.repairIfCorrupted(in: VisionE5RTCacheRepair.defaultCacheRoot())
+                    }
+
+                    let preferNonANE = Self.fallbackState.withLock { $0.preferNonANE }
+                    var attempts: [(ComputePreference, OCRRecognitionLevel)] = preferNonANE
+                        ? [(.gpu, level), (.cpu, level)]
+                        : [(.automatic, level), (.gpu, level), (.cpu, level)]
+                    if level == .accurate {
+                        attempts.append((.cpu, .fast))
+                    }
+
+                    var lastError: Error?
+                    for (index, attempt) in attempts.enumerated() {
+                        let targetImage: CGImage
+                        if index == 0 {
+                            targetImage = sendableImage.image
+                        } else {
+                            targetImage = CGImageUtilities.normalizedSRGB(sendableImage.image) ?? sendableImage.image
+                        }
+                        do {
+                            let observations = try Self.performVisionRequest(
+                                image: targetImage,
+                                level: attempt.1,
+                                languages: languages,
+                                compute: attempt.0
+                            )
+                            continuation.resume(returning: observations)
+                            return
+                        } catch {
+                            lastError = error
+                            if attempt.0 == .automatic {
+                                VisionE5RTCacheRepair.purgeCache(in: VisionE5RTCacheRepair.defaultCacheRoot())
+                                Self.fallbackState.withLock { state in
+                                    state.preferNonANE = true
+                                }
                             }
                         }
-                        request.recognitionLevel = level == .fast ? .fast : .accurate
-                        request.usesLanguageCorrection = (level == .accurate)
-                        if languages.isEmpty {
-                            request.automaticallyDetectsLanguage = true
-                        } else {
-                            request.recognitionLanguages = languages
-                            request.automaticallyDetectsLanguage = false
-                        }
-                        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-                        try handler.perform([request])
-                        continuation.resume(returning: output)
-                    } catch {
-                        continuation.resume(throwing: error)
                     }
+                    continuation.resume(throwing: lastError ?? CaptureError.captureFailed)
                 }
             }
         }
     }
+
+    private static func performVisionRequest(
+        image: CGImage,
+        level: OCRRecognitionLevel,
+        languages: [String],
+        compute: ComputePreference
+    ) throws -> [VisionTextObservation] {
+        var output: [VisionTextObservation] = []
+        let request = VNRecognizeTextRequest { request, _ in
+            guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
+            output = observations.compactMap { observation in
+                guard let candidate = observation.topCandidates(1).first else { return nil }
+                return VisionTextObservation(
+                    text: candidate.string,
+                    boundingBox: observation.boundingBox,
+                    confidence: candidate.confidence
+                )
+            }
+        }
+        request.recognitionLevel = level == .fast ? .fast : .accurate
+        request.usesLanguageCorrection = (level == .accurate)
+        if languages.isEmpty {
+            request.automaticallyDetectsLanguage = true
+        } else {
+            request.recognitionLanguages = languages
+            request.automaticallyDetectsLanguage = false
+        }
+        if compute != .automatic,
+           let stageDevices = try? request.supportedComputeStageDevices[.main] {
+            let selected: MLComputeDevice? = switch compute {
+            case .automatic:
+                nil
+            case .gpu:
+                stageDevices.first {
+                    if case .gpu = $0 { return true }
+                    return false
+                }
+            case .cpu:
+                stageDevices.first {
+                    if case .cpu = $0 { return true }
+                    return false
+                }
+            }
+            if let selected {
+                request.setComputeDevice(selected, for: .main)
+            }
+        }
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try handler.perform([request])
+        return output
+    }
+}
+
+private struct SendableCGImage: @unchecked Sendable {
+    let image: CGImage
+    init(_ image: CGImage) { self.image = image }
 }

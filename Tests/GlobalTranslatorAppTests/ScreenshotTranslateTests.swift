@@ -815,6 +815,165 @@ struct ScreenshotTranslateControllerTests {
         #expect(Int(timing.1["translate_ms"] ?? "") != nil)
         #expect(Int(timing.1["total_ms"] ?? "") != nil)
     }
+
+    @Test
+    func copyActionWithAnnotationsCopiesCompositedPNGWithoutRunningOCR() async throws {
+        let copiedImages = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let cleanImage = try #require(makeSolidTestImage(width: 120, height: 80))
+        let cleanPNG = try #require(ScreenshotImageIO.pngData(cleanImage))
+        let annotation = ScreenshotAnnotationItem(
+            kind: .rectangle(rect: CGRect(x: 10, y: 10, width: 60, height: 40), lineWidth: 3),
+            color: .red
+        )
+        let selector = FakeRegionSelector()
+        selector.result = .completed(
+            ScreenshotSelectionResult(
+                rect: CGRect(x: 40, y: 80, width: 120, height: 80),
+                annotations: [annotation],
+                action: .copyImage
+            )
+        )
+        let ocr = FakeRegionOCR()
+        let popover = FakeSelectionPopover()
+        let logger = RecordingLogger()
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: FakeRegionCapturer(image: cleanImage),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: logger,
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { StubSelectionTranslator() },
+            backendReadiness: { .ready },
+            imageCopier: { data in copiedImages.withLock { $0.append(data) } }
+        )
+
+        controller.handleHotkey()
+        try await waitUntil { copiedImages.withLock { $0.count == 1 } }
+        #expect(ocr.callCount == 0)
+        #expect(!popover.isVisible)
+        let copiedPayload = try #require(copiedImages.withLock { $0.first })
+        #expect(copiedPayload != cleanPNG)
+        let copiedEvent = try #require(logger.records.first { $0.0 == "screenshot_copied" })
+        #expect(copiedEvent.1["annotated"] == "true")
+    }
+
+    @Test
+    func saveActionWithAnnotationsSavesCompositedPNGAndShowsHintWithoutOCR() async throws {
+        let savedPayloads = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let cleanImage = try #require(makeSolidTestImage(width: 120, height: 80))
+        let cleanPNG = try #require(ScreenshotImageIO.pngData(cleanImage))
+        let annotation = ScreenshotAnnotationItem(
+            kind: .text(topLeft: CGPoint(x: 12, y: 68), text: "标注备注", fontSize: 15),
+            color: .blue
+        )
+        let selector = FakeRegionSelector()
+        selector.result = .completed(
+            ScreenshotSelectionResult(
+                rect: CGRect(x: 40, y: 80, width: 120, height: 80),
+                annotations: [annotation],
+                action: .saveImage
+            )
+        )
+        let ocr = FakeRegionOCR()
+        let popover = FakeSelectionPopover()
+        let directory = FileManager.default.temporaryDirectory
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: FakeRegionCapturer(image: cleanImage),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: RecordingLogger(),
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { StubSelectionTranslator() },
+            backendReadiness: { .ready },
+            imageSaver: { data, dir in
+                savedPayloads.withLock { $0.append(data) }
+                return dir.appendingPathComponent("annotated-shot.png")
+            }
+        )
+        controller.setSaveDirectory(directory.path)
+        controller.handleHotkey()
+
+        try await waitUntil { popover.currentContent?.status == .noTranslationNeeded }
+        #expect(ocr.callCount == 0)
+        let savedData = try #require(savedPayloads.withLock { $0.count == 1 ? $0.first : nil })
+        #expect(savedData != cleanPNG)
+        #expect(popover.currentContent?.displayTranslation == ScreenshotTranslateSupport.savedImageCopy)
+        #expect(popover.currentContent?.savedImagePath == directory.path + "/annotated-shot.png")
+    }
+
+    @Test
+    func translateActionWithAnnotationsSendsCleanImageToOCRWhileExportingAnnotatedPNG() async throws {
+        let copiedImages = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let cleanImage = try #require(makeSolidTestImage(width: 120, height: 80))
+        let cleanPNG = try #require(ScreenshotImageIO.pngData(cleanImage))
+        let annotation = ScreenshotAnnotationItem(
+            kind: .arrow(start: CGPoint(x: 10, y: 20), end: CGPoint(x: 90, y: 60), lineWidth: 3),
+            color: .green
+        )
+        let selector = FakeRegionSelector()
+        selector.result = .completed(
+            ScreenshotSelectionResult(
+                rect: CGRect(x: 40, y: 80, width: 120, height: 80),
+                annotations: [annotation],
+                action: .translate
+            )
+        )
+        let ocr = FakeRegionOCR()
+        ocr.text = "Hello world"
+        let popover = FakeSelectionPopover()
+        let translator = StubSelectionTranslator()
+        translator.result = "你好，世界"
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: FakeRegionCapturer(image: cleanImage),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: RecordingLogger(),
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { translator },
+            backendReadiness: { .ready },
+            imageCopier: { data in copiedImages.withLock { $0.append(data) } }
+        )
+        controller.setCopyImage(true)
+        controller.handleHotkey()
+
+        try await waitUntil { popover.currentContent?.status == .translated }
+        try await waitUntil { copiedImages.withLock { $0.count == 1 } }
+        let ocrInput = try #require(ocr.lastImage)
+        #expect(ScreenshotImageIO.pngData(ocrInput) == cleanPNG)
+        let copiedPayload = try #require(copiedImages.withLock { $0.first })
+        #expect(copiedPayload != cleanPNG)
+    }
+
+    @Test
+    func ocrFailureLogsSafeDomainAndCodeWithoutText() async throws {
+        let ocr = FakeRegionOCR()
+        ocr.error = NSError(domain: "com.test.vision", code: 13)
+        let popover = FakeSelectionPopover()
+        let logger = RecordingLogger()
+        let controller = ScreenshotTranslateController(
+            selector: FakeRegionSelector(),
+            capturer: FakeRegionCapturer(),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: logger,
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { StubSelectionTranslator() },
+            backendReadiness: { .ready }
+        )
+
+        controller.handleHotkey()
+        try await waitUntil { popover.currentContent?.status == .failed }
+        let failed = try #require(logger.records.first { $0.0 == "screenshot_ocr_failed" })
+        #expect(failed.1["domain"] == "com.test.vision")
+        #expect(failed.1["code"] == "13")
+    }
 }
 
 @MainActor

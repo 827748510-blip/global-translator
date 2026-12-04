@@ -19,11 +19,15 @@ public enum ScreenshotTranslateError: Error, Equatable, Sendable {
     case cancelled
 }
 
-/// Overlay result: Esc / dismiss is `cancelled`; mouse-up is always `completed`,
-/// even when the rect is smaller than `minRegionSize`.
+/// Overlay result: Esc / dismiss is `cancelled`; completing a selection returns
+/// `ScreenshotSelectionResult` (even when the rect is smaller than `minRegionSize`).
 public enum RegionSelectionOutcome: Equatable, Sendable {
     case cancelled
-    case completed(CGRect)
+    case completed(ScreenshotSelectionResult)
+
+    public static func completed(_ rect: CGRect) -> RegionSelectionOutcome {
+        .completed(ScreenshotSelectionResult(rect: rect, annotations: [], action: .translate))
+    }
 }
 
 public enum ScreenshotTranslateSupport {
@@ -32,11 +36,14 @@ public enum ScreenshotTranslateSupport {
     public static let ocrEmptyCopy = "未识别到文字"
     public static let notTranslatableCopy = "未识别到可翻译文字"
     public static let captureFailedCopy = "截图失败"
+    public static let savedImageCopy = "截图已保存"
+    public static let saveImageFailedCopy = "保存截图失败"
     public static let missingScreenCaptureCopy = "截图翻译需要屏幕录制权限，请到设置授权"
     public static let localBackendNotReadyCopy = "本地后端未就绪，请先启动 Ollama 并测试连接"
     public static let missingDeepSeekKeyCopy = SelectionTranslateSupport.missingDeepSeekKeyCopy
     public static let translatorUnavailableCopy = "翻译服务未就绪"
-    public static let overlayHintCopy = "拖选要翻译的区域，Esc 取消"
+    public static let overlayHintCopy = "点击自动选中窗口，或拖选自定义区域，Esc 取消"
+    public static let editingHintCopy = "可微调边框、画框/箭头/打字备注；Enter 确认，Esc 取消"
     public static let minRegionSize: CGFloat = 8
     /// Preferred scripts/languages so Vision skips full multi-script auto-detection
     /// on every screenshot crop while covering CJK and English mixed regions.

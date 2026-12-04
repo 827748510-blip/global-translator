@@ -1,7 +1,9 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
 @testable import GlobalTranslatorCapture
+import GlobalTranslatorCore
 
 struct VisionOCRTests {
     @Test
@@ -76,6 +78,69 @@ struct VisionOCRTests {
         )
 
         #expect(await recognizer.levels() == [.fast, .accurate])
+    }
+
+    @Test
+    func e5rtCacheRepairDetectsEmptySkeletonBundlesAndPreservesHealthyBundles() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("e5rt-repair-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let healthyRoot = tempRoot.appendingPathComponent("healthy", isDirectory: true)
+        let healthyANE = healthyRoot
+            .appendingPathComponent("26B131/HASH1/MODEL1.bundle/H17G.bundle/main/main_ane", isDirectory: true)
+        try fm.createDirectory(at: healthyANE, withIntermediateDirectories: true)
+        try Data("hash".utf8).write(to: healthyANE.appendingPathComponent("model.anehash"))
+
+        #expect(!VisionE5RTCacheRepair.hasCorruptedBundle(in: healthyRoot, fileManager: fm))
+        #expect(!VisionE5RTCacheRepair.repairIfCorrupted(in: healthyRoot, fileManager: fm))
+        #expect(fm.fileExists(atPath: healthyRoot.path))
+
+        let brokenRoot = tempRoot.appendingPathComponent("broken", isDirectory: true)
+        let brokenANE = brokenRoot
+            .appendingPathComponent("26B131/HASH2/MODEL2.bundle/H17G.bundle/main/main_ane", isDirectory: true)
+        try fm.createDirectory(at: brokenANE, withIntermediateDirectories: true)
+
+        #expect(VisionE5RTCacheRepair.hasCorruptedBundle(in: brokenRoot, fileManager: fm))
+        #expect(VisionE5RTCacheRepair.repairIfCorrupted(in: brokenRoot, fileManager: fm))
+        #expect(!fm.fileExists(atPath: brokenRoot.path))
+    }
+
+    @Test
+    func visionFrameworkRecognizerReadsDarkModeChineseAndEnglishText() async throws {
+        let width = 760
+        let height = 200
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let nsContext = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsContext
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 28, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        ("自动化" as NSString).draw(at: CGPoint(x: 28, y: 132), withAttributes: attrs)
+        ("Connect an account so the agent can run automations." as NSString)
+            .draw(at: CGPoint(x: 28, y: 74), withAttributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+
+        let image = try #require(context.makeImage())
+        let recognizer = VisionFrameworkRecognizer(recognitionLanguages: ScreenshotTranslateSupport.recognitionLanguages)
+        let observations = try await recognizer.recognize(image: image, level: .accurate)
+        let joined = ScreenshotOCRAssembler.joinedText(from: observations)
+        #expect(joined.contains("自动化"))
+        #expect(joined.contains("Connect an account"))
     }
 }
 
