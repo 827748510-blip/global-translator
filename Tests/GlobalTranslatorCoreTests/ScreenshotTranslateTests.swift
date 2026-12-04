@@ -259,4 +259,115 @@ struct ScreenshotTranslateCoreTests {
         #expect(withOptimize.showsOptimizeAction)
         #expect(!withOptimize.allowsCopyOriginal)
     }
+
+    @Test
+    func windowHitTesterChoosesFrontmostWindowAndFallsBackToScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 1_920, height: 1_080)
+        let front = ScreenshotWindowCandidate(
+            windowID: 1,
+            ownerPID: 10,
+            frame: CGRect(x: 100, y: 100, width: 400, height: 300)
+        )
+        let back = ScreenshotWindowCandidate(
+            windowID: 2,
+            ownerPID: 11,
+            frame: CGRect(x: 50, y: 50, width: 800, height: 600)
+        )
+
+        #expect(
+            ScreenshotWindowHitTester.hitTest(
+                at: CGPoint(x: 200, y: 200),
+                candidates: [front, back],
+                screenFrame: screen
+            ) == front.frame
+        )
+        #expect(
+            ScreenshotWindowHitTester.hitTest(
+                at: CGPoint(x: 650, y: 500),
+                candidates: [front, back],
+                screenFrame: screen
+            ) == back.frame
+        )
+        #expect(
+            ScreenshotWindowHitTester.hitTest(
+                at: CGPoint(x: 1_500, y: 900),
+                candidates: [front, back],
+                screenFrame: screen
+            ) == screen
+        )
+    }
+
+    @Test
+    func selectionResizerHandlesEdgesCornersMoveAndClamping() {
+        let bounds = CGRect(x: 0, y: 0, width: 1_000, height: 800)
+        let initial = CGRect(x: 100, y: 100, width: 200, height: 150)
+
+        #expect(
+            ScreenshotSelectionResizer.hitTest(
+                point: CGPoint(x: 100, y: 250),
+                rect: initial,
+                allowMove: true
+            ) == .topLeft
+        )
+        #expect(
+            ScreenshotSelectionResizer.hitTest(
+                point: CGPoint(x: 300, y: 175),
+                rect: initial,
+                allowMove: false
+            ) == .right
+        )
+        #expect(
+            ScreenshotSelectionResizer.hitTest(
+                point: CGPoint(x: 200, y: 175),
+                rect: initial,
+                allowMove: true
+            ) == .move
+        )
+
+        let grown = ScreenshotSelectionResizer.resized(
+            from: initial,
+            handle: .topRight,
+            delta: CGSize(width: 50, height: 40),
+            bounds: bounds,
+            minSize: 16
+        )
+        #expect(grown == CGRect(x: 100, y: 100, width: 250, height: 190))
+
+        let clampedMin = ScreenshotSelectionResizer.resized(
+            from: initial,
+            handle: .left,
+            delta: CGSize(width: 500, height: 0),
+            bounds: bounds,
+            minSize: 20
+        )
+        #expect(clampedMin == CGRect(x: 280, y: 100, width: 20, height: 150))
+
+        let moved = ScreenshotSelectionResizer.resized(
+            from: initial,
+            handle: .move,
+            delta: CGSize(width: 900, height: 700),
+            bounds: bounds,
+            minSize: 16
+        )
+        #expect(moved == CGRect(x: 800, y: 650, width: 200, height: 150))
+    }
+
+    @Test
+    func arrowGeometryAndAnnotationTranslationPreserveCoordinateIntegrity() {
+        #expect(ScreenshotArrowGeometry.polygonPoints(from: .zero, to: CGPoint(x: 1, y: 1), lineWidth: 3).isEmpty)
+        let points = ScreenshotArrowGeometry.polygonPoints(
+            from: CGPoint(x: 10, y: 20),
+            to: CGPoint(x: 110, y: 20),
+            lineWidth: 3
+        )
+        #expect(points.count == 7)
+        #expect(points[3] == CGPoint(x: 110, y: 20))
+
+        let rectItem = ScreenshotAnnotationItem(
+            kind: .rectangle(rect: CGRect(x: 120, y: 240, width: 50, height: 30), lineWidth: 3),
+            color: .red
+        )
+        let local = rectItem.translated(by: CGPoint(x: -100, y: -200))
+        #expect(local.kind == .rectangle(rect: CGRect(x: 20, y: 40, width: 50, height: 30), lineWidth: 3))
+    }
 }

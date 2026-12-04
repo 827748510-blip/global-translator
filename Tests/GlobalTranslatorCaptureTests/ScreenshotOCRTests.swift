@@ -74,14 +74,27 @@ struct ScreenshotOCRTests {
     }
 
     @Test
-    func regionOCRDownsamplesOversizedScreenshotTo1600() async throws {
+    func regionOCRDownsamplesOversizedScreenshotTo2560() async throws {
         let capturingRecognizer = ImageSizeCapturingRecognizer()
         let service = RegionVisionOCRService(recognizer: capturingRecognizer)
-        let oversized = try #require(makeTestImage(width: 3_200, height: 1_600))
+        let oversized = try #require(makeTestImage(width: 5_120, height: 2_560))
         _ = try await service.recognizeJoinedText(image: oversized)
-        let seen = try #require(await capturingRecognizer.lastSize)
-        #expect(seen.width == 1_600)
-        #expect(seen.height == 800)
+        let seen = try #require(await capturingRecognizer.firstSize)
+        #expect(seen.width == 2_560)
+        #expect(seen.height == 1_280)
+    }
+
+    @Test
+    func regionOCRRetriesPaddedImageWhenInitialPassIsEmpty() async throws {
+        let capturingRecognizer = ImageSizeCapturingRecognizer()
+        let service = RegionVisionOCRService(recognizer: capturingRecognizer)
+        let smallCrop = try #require(makeTestImage(width: 120, height: 40))
+        _ = try await service.recognizeJoinedText(image: smallCrop)
+        let sizes = await capturingRecognizer.allSizes
+        #expect(sizes.count == 2)
+        #expect(sizes[0] == CGSize(width: 120, height: 40))
+        #expect(sizes[1].width > sizes[0].width)
+        #expect(sizes[1].height > sizes[0].height)
     }
 
     @Test
@@ -107,10 +120,15 @@ struct ScreenshotOCRTests {
 }
 
 private actor ImageSizeCapturingRecognizer: VisionTextRecognizing {
-    private(set) var lastSize: CGSize?
+    private(set) var firstSize: CGSize?
+    private(set) var allSizes: [CGSize] = []
 
     func recognize(image: CGImage, level _: OCRRecognitionLevel) async throws -> [VisionTextObservation] {
-        lastSize = CGSize(width: image.width, height: image.height)
+        let size = CGSize(width: image.width, height: image.height)
+        if firstSize == nil {
+            firstSize = size
+        }
+        allSizes.append(size)
         return []
     }
 }

@@ -265,12 +265,13 @@ public final class ScreenshotTranslateController {
         case .cancelled:
             logger.event("screenshot_cancelled", fields: [:])
             return
-        case .completed(let rect):
-            await process(rect: rect, capture: capture)
+        case .completed(let result):
+            await process(result: result, capture: capture)
         }
     }
 
-    private func process(rect: CGRect, capture: UInt64) async {
+    private func process(result: ScreenshotSelectionResult, capture: UInt64) async {
+        let rect = result.rect
         guard !Task.isCancelled, isCurrent(capture) else { return }
         guard !isCaptureProtected() else {
             logger.event("screenshot_protected_blocked", fields: [:])
@@ -286,17 +287,10 @@ public final class ScreenshotTranslateController {
             )
             return
         }
-        popover.show(
-            SelectionPopoverContent.loading(
-                original: "",
-                screenFrame: rect,
-                message: "正在识别文字…"
-            ).asScreenshotResult()
-        )
         let pipelineStartedAt = ProcessInfo.processInfo.systemUptime
-        let image: CGImage
+        let cleanImage: CGImage
         do {
-            image = try await capturer.capture(rect: rect)
+            cleanImage = try await capturer.capture(rect: rect)
             try Task.checkCancellation()
         } catch is CancellationError {
             return
@@ -319,15 +313,88 @@ public final class ScreenshotTranslateController {
             popover.dismiss()
             return
         }
+
+        switch result.action {
+        case .copyImage:
+            let exportImage = await compositedImage(cleanImage, result: result)
+            guard isCurrent(capture), !isCaptureProtected() else { return }
+            guard let data = await ScreenshotImageIO.pngDataOffMain(exportImage) else {
+                presentFailure(
+                    original: "",
+                    message: ScreenshotTranslateSupport.captureFailedCopy,
+                    screenFrame: rect
+                )
+                return
+            }
+            guard isCurrent(capture), !isCaptureProtected() else { return }
+            await clipboardCoordinator.withMainActorExclusiveAccess {
+                guard self.isCurrent(capture), !self.isCaptureProtected() else { return }
+                self.imageCopier(data)
+                self.clipboardImageKept = true
+                self.logger.event("screenshot_copied", fields: [
+                    "annotated": result.annotations.isEmpty ? "false" : "true"
+                ])
+            }
+            return
+
+        case .saveImage:
+            let exportImage = await compositedImage(cleanImage, result: result)
+            guard isCurrent(capture), !isCaptureProtected() else { return }
+            guard let data = await ScreenshotImageIO.pngDataOffMain(exportImage) else {
+                logger.event("screenshot_save_failed", fields: ["status": "encode"])
+                presentFailure(
+                    original: "",
+                    message: ScreenshotTranslateSupport.saveImageFailedCopy,
+                    screenFrame: rect
+                )
+                return
+            }
+            guard isCurrent(capture) else { return }
+            let directory = URL(fileURLWithPath: saveDirectoryPath, isDirectory: true)
+            do {
+                let savedPath = try await saveImageData(data, to: directory).path
+                guard isCurrent(capture) else { return }
+                lastSavedImagePath = savedPath
+                logger.event("screenshot_saved", fields: [
+                    "annotated": result.annotations.isEmpty ? "false" : "true"
+                ])
+                presentNoTranslationNeeded(
+                    original: "",
+                    message: ScreenshotTranslateSupport.savedImageCopy,
+                    screenFrame: rect
+                )
+            } catch {
+                guard isCurrent(capture) else { return }
+                logger.event("screenshot_save_failed", fields: ["status": "error"])
+                presentFailure(
+                    original: "",
+                    message: ScreenshotTranslateSupport.saveImageFailedCopy,
+                    screenFrame: rect
+                )
+            }
+            return
+
+        case .translate:
+            break
+        }
+
+        popover.show(
+            SelectionPopoverContent.loading(
+                original: "",
+                screenFrame: rect,
+                message: "正在识别文字…"
+            ).asScreenshotResult()
+        )
         // 并发启动截图编码/保存/复制与 OCR 识别，缩短从框选完成到首屏结果的总耗时。
+        // OCR 始终使用无标注原图，避免框线/文字备注干扰识别与翻译。
         let artifactTask = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
-            await self.handleImageArtifacts(image, capture: capture)
+            await self.handleImageArtifacts(cleanImage, result: result, capture: capture)
         }
         let ocrStartedAt = ProcessInfo.processInfo.systemUptime
         let recognized: String
         do {
-            recognized = try await ocr.recognizeJoinedText(image: image)
+            recognized = try await ocr.recognizeJoinedText(image: cleanImage)
             try Task.checkCancellation()
         } catch is CancellationError {
             return
@@ -336,7 +403,12 @@ public final class ScreenshotTranslateController {
                 await artifactTask.value
             }
             guard isCurrent(capture) else { return }
-            logger.event("screenshot_ocr_failed", fields: ["status": "error"])
+            let nsError = error as NSError
+            logger.event("screenshot_ocr_failed", fields: [
+                "status": "error",
+                "domain": nsError.domain,
+                "code": String(nsError.code)
+            ])
             presentFailure(
                 original: "",
                 message: ScreenshotTranslateSupport.ocrFailedCopy,
@@ -602,15 +674,35 @@ public final class ScreenshotTranslateController {
         try? pasteboardWriter(trimmed)
     }
 
+    private func compositedImage(_ cleanImage: CGImage, result: ScreenshotSelectionResult) async -> CGImage {
+        guard !result.annotations.isEmpty else { return cleanImage }
+        let box = SendableImage(image: cleanImage)
+        let annotations = result.annotations
+        let pointSize = result.rect.size
+        return await Task.detached(priority: .userInitiated) {
+            ScreenshotAnnotationRenderer.render(
+                annotations: annotations,
+                onto: box.image,
+                selectionPointSize: pointSize
+            )
+        }.value
+    }
+
     /// 保存 / 复制截图（按开关）。PNG 编码与写盘都在后台：4K 截图在主线程编码
     /// 会把弹层和快捷键一起卡住。失败只记日志，不阻断翻译流程。
     /// 后台结果返回后必须重新确认本轮截图仍然有效，否则过期结果会覆盖新一轮的
     /// 保存路径、清空或改写剪贴板（`Task.detached` 不随旧 run 取消）。
-    private func handleImageArtifacts(_ image: CGImage, capture: UInt64) async {
+    private func handleImageArtifacts(
+        _ cleanImage: CGImage,
+        result: ScreenshotSelectionResult,
+        capture: UInt64
+    ) async {
         lastSavedImagePath = nil
         clipboardImageKept = false
         guard saveImageEnabled || copyImageEnabled else { return }
-        guard let data = await ScreenshotImageIO.pngDataOffMain(image) else {
+        let exportImage = await compositedImage(cleanImage, result: result)
+        guard isCurrent(capture) else { return }
+        guard let data = await ScreenshotImageIO.pngDataOffMain(exportImage) else {
             if saveImageEnabled {
                 logger.event("screenshot_save_failed", fields: ["status": "encode"])
             }

@@ -722,9 +722,11 @@ final class FakeRegionOCR: RegionTextRecognizing, @unchecked Sendable {
     var text = "Hello world"
     var error: Error?
     private(set) var callCount = 0
+    private(set) var lastImage: CGImage?
 
     func recognizeJoinedText(image: CGImage) async throws -> String {
         callCount += 1
+        lastImage = image
         if let error { throw error }
         return text
     }

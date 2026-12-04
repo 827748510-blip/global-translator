@@ -93,6 +93,75 @@ enum CGImageUtilities {
         return image.cropping(to: topLeft)
     }
 
+    static func normalizedSRGB(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? rgbColorSpace
+        return autoreleasepool {
+            guard let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return context.makeImage()
+        }
+    }
+
+    static func paddedForOCR(
+        _ image: CGImage,
+        padding: Int = 24,
+        minimumTargetLongEdge: Int = 900
+    ) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let safePadding = max(0, padding)
+        let longEdge = max(width, height)
+        let scale = longEdge < minimumTargetLongEdge
+            ? min(2.0, Double(minimumTargetLongEdge) / Double(max(1, longEdge)))
+            : 1.0
+        let contentW = max(1, Int((Double(width) * scale).rounded()))
+        let contentH = max(1, Int((Double(height) * scale).rounded()))
+        let totalW = contentW + safePadding * 2
+        let totalH = contentH + safePadding * 2
+        let cornerSamples = grayscaleBytes(image, side: 4)
+        let isDarkBackground: Bool
+        if cornerSamples.count >= 16 {
+            let cornerAvg = (Int(cornerSamples[0]) + Int(cornerSamples[3]) + Int(cornerSamples[12]) + Int(cornerSamples[15])) / 4
+            isDarkBackground = cornerAvg < 128
+        } else {
+            isDarkBackground = false
+        }
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? rgbColorSpace
+        return autoreleasepool {
+            guard let context = CGContext(
+                data: nil,
+                width: totalW,
+                height: totalH,
+                bitsPerComponent: 8,
+                bytesPerRow: totalW * 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            if isDarkBackground {
+                context.setFillColor(red: 0.06, green: 0.06, blue: 0.06, alpha: 1.0)
+            } else {
+                context.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            }
+            context.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: safePadding, y: safePadding, width: contentW, height: contentH))
+            return context.makeImage()
+        }
+    }
+
     private static func rgbaContext(width: Int, height: Int) -> CGContext? {
         CGContext(
             data: nil,

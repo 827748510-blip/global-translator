@@ -51,8 +51,13 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         let value: SCDisplay
     }
 
+    private struct SendableRunningApplication: @unchecked Sendable {
+        let value: SCRunningApplication
+    }
+
     private struct DisplayCacheState: Sendable {
         var displaysByID: [CGDirectDisplayID: SendableDisplay] = [:]
+        var ownApplication: SendableRunningApplication?
         var refreshedAt: TimeInterval = -.infinity
     }
 
@@ -109,20 +114,30 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
             maximumDimension: maximumDimension
         )
 
-        let cached = cachedDisplay(for: displayID)
-        let usedCache = cached != nil
+        let cached = cachedCaptureState(for: displayID)
+        let usedCache = cached.display != nil
         let displayBox: SendableDisplay
-        if let cached {
-            displayBox = cached
-        } else if let refreshed = try await refreshDisplayMap()[displayID] {
-            displayBox = refreshed
+        let ownApp: SendableRunningApplication?
+        if let cachedDisplay = cached.display {
+            displayBox = cachedDisplay
+            ownApp = cached.ownApp
         } else {
-            throw CaptureError.captureFailed
+            let refreshed = try await refreshDisplayMap()
+            guard let refreshedDisplay = refreshed.displays[displayID] else {
+                throw CaptureError.captureFailed
+            }
+            displayBox = refreshedDisplay
+            ownApp = refreshed.ownApp
         }
 
         let image: CGImage
         do {
-            image = try await captureFromDisplay(displayBox.value, sourceRect: sourceRect, targetSize: targetSize)
+            image = try await captureFromDisplay(
+                displayBox.value,
+                excludingOwnApplication: ownApp?.value,
+                sourceRect: sourceRect,
+                targetSize: targetSize
+            )
         } catch is CancellationError {
             throw CancellationError()
         } catch CaptureError.protected(let reason) {
@@ -130,10 +145,16 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         } catch {
             guard usedCache else { throw error }
             invalidateDisplayCache()
-            guard let refreshed = try await refreshDisplayMap()[displayID] else {
+            let refreshed = try await refreshDisplayMap()
+            guard let refreshedDisplay = refreshed.displays[displayID] else {
                 throw CaptureError.captureFailed
             }
-            image = try await captureFromDisplay(refreshed.value, sourceRect: sourceRect, targetSize: targetSize)
+            image = try await captureFromDisplay(
+                refreshedDisplay.value,
+                excludingOwnApplication: refreshed.ownApp?.value,
+                sourceRect: sourceRect,
+                targetSize: targetSize
+            )
         }
         try permissions.snapshot.validateCapture(source: .visionOCR)
         return RegionCaptureFallback.croppedIfFullDisplay(
@@ -146,10 +167,16 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
 
     private func captureFromDisplay(
         _ display: SCDisplay,
+        excludingOwnApplication ownApplication: SCRunningApplication?,
         sourceRect: CGRect,
         targetSize: CGSize
     ) async throws -> CGImage {
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter: SCContentFilter
+        if let ownApplication {
+            filter = SCContentFilter(display: display, excludingApplications: [ownApplication], exceptingWindows: [])
+        } else {
+            filter = SCContentFilter(display: display, excludingWindows: [])
+        }
         let configuration = SCStreamConfiguration()
         configuration.sourceRect = sourceRect
         configuration.width = Int(targetSize.width)
@@ -160,14 +187,14 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         return try await captureImage(filter: filter, configuration: configuration)
     }
 
-    private func cachedDisplay(for displayID: CGDirectDisplayID) -> SendableDisplay? {
+    private func cachedCaptureState(for displayID: CGDirectDisplayID) -> (display: SendableDisplay?, ownApp: SendableRunningApplication?) {
         let now = ProcessInfo.processInfo.systemUptime
         return displayCacheLock.withLock { state in
             guard !state.displaysByID.isEmpty,
                   now - state.refreshedAt <= Self.displayCacheTTLSeconds else {
-                return nil
+                return (nil, nil)
             }
-            return state.displaysByID[displayID]
+            return (state.displaysByID[displayID], state.ownApplication)
         }
     }
 
@@ -177,7 +204,7 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         }
     }
 
-    private func refreshDisplayMap() async throws -> [CGDirectDisplayID: SendableDisplay] {
+    private func refreshDisplayMap() async throws -> (displays: [CGDirectDisplayID: SendableDisplay], ownApp: SendableRunningApplication?) {
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -189,12 +216,16 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         for display in content.displays {
             map[display.displayID] = SendableDisplay(value: display)
         }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let ownApp = content.applications
+            .first { $0.processID == currentPID }
+            .map(SendableRunningApplication.init(value:))
         let frozenMap = map
         let now = ProcessInfo.processInfo.systemUptime
         displayCacheLock.withLock { state in
-            state = DisplayCacheState(displaysByID: frozenMap, refreshedAt: now)
+            state = DisplayCacheState(displaysByID: frozenMap, ownApplication: ownApp, refreshedAt: now)
         }
-        return frozenMap
+        return (frozenMap, ownApp)
     }
 
     public static func displayID(of screen: NSScreen) -> CGDirectDisplayID {
