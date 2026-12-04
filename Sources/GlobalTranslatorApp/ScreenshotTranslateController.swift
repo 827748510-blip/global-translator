@@ -374,6 +374,16 @@ public final class ScreenshotTranslateController {
             }
             return
 
+        case .extractText:
+            await handleExtractText(
+                cleanImage: cleanImage,
+                rect: rect,
+                capture: capture,
+                captureMS: captureMS,
+                pipelineStartedAt: pipelineStartedAt
+            )
+            return
+
         case .translate:
             break
         }
@@ -476,6 +486,94 @@ public final class ScreenshotTranslateController {
                 pipelineStartedAt: pipelineStartedAt
             )
         }
+    }
+
+    /// 「提取文字」：仅对无标注原图做本地 Vision OCR，跳过翻译与不可译过滤，
+    /// 自动写入剪贴板并在弹层展示完整结果（保留一键「翻译」和「复制文字」入口）。
+    private func handleExtractText(
+        cleanImage: CGImage,
+        rect: CGRect,
+        capture: UInt64,
+        captureMS: Int,
+        pipelineStartedAt: TimeInterval
+    ) async {
+        popover.show(
+            SelectionPopoverContent.loading(
+                original: "",
+                screenFrame: rect,
+                message: ScreenshotTranslateSupport.extractingTextCopy
+            ).asScreenshotResult()
+        )
+        let ocrStartedAt = ProcessInfo.processInfo.systemUptime
+        let recognized: String
+        do {
+            recognized = try await ocr.recognizeJoinedText(image: cleanImage)
+            try Task.checkCancellation()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isCurrent(capture) else { return }
+            let nsError = error as NSError
+            logger.event("screenshot_ocr_failed", fields: [
+                "status": "error",
+                "domain": nsError.domain,
+                "code": String(nsError.code)
+            ])
+            presentFailure(
+                original: "",
+                message: ScreenshotTranslateSupport.ocrFailedCopy,
+                screenFrame: rect
+            )
+            return
+        }
+        let ocrMS = Self.elapsedMilliseconds(since: ocrStartedAt)
+        guard isCurrent(capture) else { return }
+        guard !isCaptureProtected() else {
+            popover.dismiss()
+            return
+        }
+        let text = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            logger.event("screenshot_ocr_empty", fields: [:])
+            presentNoTranslationNeeded(
+                original: "",
+                message: ScreenshotTranslateSupport.ocrEmptyCopy,
+                screenFrame: rect
+            )
+            return
+        }
+        var copySucceeded = false
+        await clipboardCoordinator.withMainActorExclusiveAccess {
+            guard self.isCurrent(capture), !self.isCaptureProtected() else { return }
+            do {
+                try self.pasteboardWriter(text)
+                copySucceeded = true
+            } catch {
+                copySucceeded = false
+            }
+        }
+        guard isCurrent(capture) else { return }
+        guard !isCaptureProtected() else {
+            popover.dismiss()
+            return
+        }
+        let totalMS = Self.elapsedMilliseconds(since: pipelineStartedAt)
+        logger.event("screenshot_text_extracted", fields: [
+            "capture_ms": String(captureMS),
+            "ocr_ms": String(ocrMS),
+            "total_ms": String(totalMS),
+            "copied": copySucceeded ? "true" : "false"
+        ])
+        let hint = copySucceeded
+            ? ScreenshotTranslateSupport.extractedTextCopiedHint
+            : ScreenshotTranslateSupport.extractedTextCopyFailedHint
+        popover.show(
+            SelectionPopoverContent.extractedText(
+                text,
+                screenFrame: rect,
+                clipboardHint: hint
+            )
+        )
     }
 
     /// 「无需翻译」是独立成功状态：文案说明原因，弹层保持非失败样式。
@@ -744,10 +842,12 @@ public final class ScreenshotTranslateController {
     private func withArtifactHints(_ content: SelectionPopoverContent) -> SelectionPopoverContent {
         var copy = content
         copy.savedImagePath = lastSavedImagePath
-        // 只有「自动复制译文」开着才谈得上被压制，否则这句提示是噪音。
-        copy.clipboardHint = clipboardImageKept && autoCopy
-            ? SelectionTranslateSupport.clipboardImageKeptCopy
-            : nil
+        // 只有「自动复制译文」开着才谈得上被压制，否则这句提示是噪音；保留已有显式提示（如提取文字自动复制提示）。
+        if copy.clipboardHint == nil {
+            copy.clipboardHint = clipboardImageKept && autoCopy
+                ? SelectionTranslateSupport.clipboardImageKeptCopy
+                : nil
+        }
         return copy
     }
 

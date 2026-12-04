@@ -250,6 +250,7 @@ public struct SelectionTranslatePopoverView: View {
                     if content.allowsCopy {
                         let copyIdleTitle: String = {
                             guard content.isScreenshotResult else { return SelectionCopyFeedback.idle.title }
+                            if content.status == .extractedText { return "复制文字" }
                             return content.allowsCopyOriginal ? "复制译文" : "复制原文"
                         }()
                         let copyTitle = chrome.copyFeedback == .idle ? copyIdleTitle : chrome.copyFeedback.title
@@ -306,6 +307,7 @@ public struct SelectionTranslatePopoverView: View {
     }
 
     private func resultAccessibilityLabel(for content: SelectionPopoverContent) -> String {
+        if content.status == .extractedText { return "提取的文字" }
         if content.isCodeSnippet { return "代码翻译结果" }
         switch content.status {
         case .optimized, .optimizing:
@@ -451,7 +453,7 @@ enum SelectionPopoverLayout {
         switch status {
         case .alreadyChinese, .noTranslationNeeded, .failed, .unavailable:
             return true
-        case .loading, .optimizing, .translated, .optimized:
+        case .loading, .optimizing, .translated, .extractedText, .optimized:
             return false
         }
     }

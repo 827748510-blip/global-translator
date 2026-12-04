@@ -974,6 +974,104 @@ struct ScreenshotTranslateControllerTests {
         #expect(failed.1["domain"] == "com.test.vision")
         #expect(failed.1["code"] == "13")
     }
+
+    @Test
+    func extractTextActionRunsCleanImageOCRAutoCopiesSkipsTranslationAndAllowsFollowUpTranslate() async throws {
+        let copiedImages = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let copiedTexts = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let cleanImage = try #require(makeSolidTestImage(width: 120, height: 80))
+        let cleanPNG = try #require(ScreenshotImageIO.pngData(cleanImage))
+        let annotation = ScreenshotAnnotationItem(
+            kind: .rectangle(rect: CGRect(x: 10, y: 10, width: 60, height: 40), lineWidth: 3),
+            color: .red
+        )
+        let selector = FakeRegionSelector()
+        selector.result = .completed(
+            ScreenshotSelectionResult(
+                rect: CGRect(x: 40, y: 80, width: 120, height: 80),
+                annotations: [annotation],
+                action: .extractText
+            )
+        )
+        let ocr = FakeRegionOCR()
+        ocr.text = "https://example.com/v1.2.3\n接口文档说明"
+        let popover = FakeSelectionPopover()
+        let translator = StubSelectionTranslator()
+        translator.result = "https://example.com/v1.2.3\nAPI documentation"
+        let logger = RecordingLogger()
+
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: FakeRegionCapturer(image: cleanImage),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: logger,
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { translator },
+            backendReadiness: { .ready },
+            pasteboardWriter: { text in
+                copiedTexts.withLock { $0.append(text) }
+            },
+            imageCopier: { data in
+                copiedImages.withLock { $0.append(data) }
+            }
+        )
+        controller.setCopyImage(true)
+        controller.handleHotkey()
+
+        try await waitUntil { popover.currentContent?.status == .extractedText }
+        let ocrInput = try #require(ocr.lastImage)
+        #expect(ScreenshotImageIO.pngData(ocrInput) == cleanPNG)
+        #expect(copiedImages.withLock { $0.isEmpty })
+        #expect(translator.texts.isEmpty)
+        #expect(copiedTexts.withLock { $0 } == ["https://example.com/v1.2.3\n接口文档说明"])
+        #expect(popover.currentContent?.displayTranslation == "https://example.com/v1.2.3\n接口文档说明")
+        #expect(popover.currentContent?.clipboardHint == ScreenshotTranslateSupport.extractedTextCopiedHint)
+        #expect(popover.currentContent?.showsTranslateAction == true)
+        #expect(logger.records.contains { $0.0 == "screenshot_text_extracted" && $0.1["copied"] == "true" })
+
+        popover.onTranslate?()
+        try await waitUntil { popover.currentContent?.status == .translated }
+        #expect(translator.texts == ["https://example.com/v1.2.3\n接口文档说明"])
+        #expect(popover.currentContent?.displayTranslation == "https://example.com/v1.2.3\nAPI documentation")
+    }
+
+    @Test
+    func extractTextActionWithEmptyOCRShowsNoTextWithoutWritingClipboard() async throws {
+        let copiedTexts = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let selector = FakeRegionSelector()
+        selector.result = .completed(
+            ScreenshotSelectionResult(
+                rect: CGRect(x: 40, y: 80, width: 120, height: 80),
+                annotations: [],
+                action: .extractText
+            )
+        )
+        let ocr = FakeRegionOCR()
+        ocr.text = "   \n  "
+        let popover = FakeSelectionPopover()
+
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: FakeRegionCapturer(),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: RecordingLogger(),
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { StubSelectionTranslator() },
+            backendReadiness: { .ready },
+            pasteboardWriter: { text in
+                copiedTexts.withLock { $0.append(text) }
+            }
+        )
+        controller.handleHotkey()
+
+        try await waitUntil { popover.currentContent?.status == .noTranslationNeeded }
+        #expect(copiedTexts.withLock { $0.isEmpty })
+        #expect(popover.currentContent?.displayTranslation == ScreenshotTranslateSupport.ocrEmptyCopy)
+    }
 }
 
 @MainActor

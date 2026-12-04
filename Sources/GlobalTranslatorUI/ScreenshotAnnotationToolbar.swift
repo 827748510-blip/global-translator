@@ -131,6 +131,7 @@ struct ScreenshotAnnotationToolbarView: View {
     var onCancel: () -> Void
     var onSave: () -> Void
     var onCopy: () -> Void
+    var onExtractText: () -> Void = {}
     var onTranslate: () -> Void
 
     private var effectiveReduceTransparency: Bool {
@@ -229,6 +230,13 @@ struct ScreenshotAnnotationToolbarView: View {
                     ? "复制带标注截图到剪贴板 (双击 / Enter / ⌘C)"
                     : "复制截图到剪贴板 (双击 / ⌘C)",
                 action: onCopy
+            )
+            actionPillButton(
+                title: "提取文字",
+                systemImage: "text.viewfinder",
+                isPrimary: false,
+                hint: "仅识别并提取原图文字到剪贴板 (⌘E)",
+                action: onExtractText
             )
             actionPillButton(
                 title: "翻译",
