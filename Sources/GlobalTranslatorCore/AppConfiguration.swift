@@ -67,8 +67,7 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
         self.autoCopyScreenshotTranslation = autoCopyScreenshotTranslation
         self.saveScreenshotImage = saveScreenshotImage
         self.copyScreenshotImage = copyScreenshotImage
-        let trimmedDirectory = screenshotSaveDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.screenshotSaveDirectory = trimmedDirectory.isEmpty ? Self.defaultScreenshotSaveDirectory : trimmedDirectory
+        self.screenshotSaveDirectory = Self.normalizedScreenshotSaveDirectory(screenshotSaveDirectory)
         self.githubStarPromptDismissed = githubStarPromptDismissed
     }
 
@@ -84,6 +83,13 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Pictures/Global Translator 截图", isDirectory: true)
             .path
+    }
+
+    public static func normalizedScreenshotSaveDirectory(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return defaultScreenshotSaveDirectory }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL.path
     }
 
     public static func isSupportedDeepSeekModel(_ model: String) -> Bool {
@@ -149,8 +155,7 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
         saveScreenshotImage = try container.decodeIfPresent(Bool.self, forKey: .saveScreenshotImage) ?? false
         copyScreenshotImage = try container.decodeIfPresent(Bool.self, forKey: .copyScreenshotImage) ?? false
         let savedDirectory = try container.decodeIfPresent(String.self, forKey: .screenshotSaveDirectory) ?? Self.defaultScreenshotSaveDirectory
-        let trimmedDirectory = savedDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-        screenshotSaveDirectory = trimmedDirectory.isEmpty ? Self.defaultScreenshotSaveDirectory : trimmedDirectory
+        screenshotSaveDirectory = Self.normalizedScreenshotSaveDirectory(savedDirectory)
         githubStarPromptDismissed = try container.decodeIfPresent(Bool.self, forKey: .githubStarPromptDismissed) ?? false
     }
 

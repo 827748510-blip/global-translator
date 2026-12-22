@@ -425,8 +425,13 @@ public struct SelectionPopoverContent: Equatable, Sendable {
         return copy
     }
 
+    public var showsRevealSavedImageAction: Bool {
+        guard let savedImagePath else { return false }
+        return !savedImagePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     public var showsActionButtons: Bool {
-        showsTranslateAction || showsOptimizeAction || allowsCopyOriginal || allowsCopy || showsOpenSettingsAction
+        showsTranslateAction || showsOptimizeAction || allowsCopyOriginal || allowsCopy || showsRevealSavedImageAction || showsOpenSettingsAction
     }
 
     public var copyText: String {

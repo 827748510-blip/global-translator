@@ -544,4 +544,35 @@ struct RegionSelectionOverlayTests {
         }
         #expect(result.action == .extractText)
     }
+
+    @Test
+    func shiftCommandSShortcutCompletesSelectionWithSaveImageAsAction() async throws {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        let overlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [] }
+        )
+        let selection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        defer { overlay.cancel() }
+        try await waitUntil { overlay.isSelecting }
+
+        let selStart = CGPoint(x: primary.frame.minX + 100, y: primary.frame.minY + 100)
+        let selEnd = CGPoint(x: primary.frame.minX + 420, y: primary.frame.minY + 340)
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+        #expect(overlay.isEditingSelectionForTesting)
+
+        let handled = overlay.handleKeyDownForTesting(modifiers: [.command, .shift], characters: "s")
+        #expect(handled)
+
+        guard case .completed(let result) = await selection.value else {
+            Issue.record("expected ⇧⌘S to complete selection")
+            return
+        }
+        #expect(result.action == .saveImageAs)
+    }
 }

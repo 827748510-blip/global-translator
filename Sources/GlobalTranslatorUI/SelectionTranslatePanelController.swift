@@ -205,6 +205,7 @@ public protocol SelectionPopoverControlling: AnyObject {
     var onTranslate: (() -> Void)? { get set }
     var onOptimize: (() -> Void)? { get set }
     var onOpenSettings: (() -> Void)? { get set }
+    var onRevealSavedImage: ((String) -> Void)? { get set }
     var onOptimizeModeChange: ((PromptOptimizeMode) -> Void)? { get set }
     var optimizeMode: PromptOptimizeMode { get set }
     var copyFeedback: SelectionCopyFeedback { get }
@@ -222,6 +223,10 @@ public extension SelectionPopoverControlling {
         get { nil }
         set {}
     }
+    var onRevealSavedImage: ((String) -> Void)? {
+        get { nil }
+        set {}
+    }
     func containsInteraction(at location: CGPoint) -> Bool {
         panelFrame?.contains(location) == true
     }
@@ -235,6 +240,7 @@ public final class NullSelectionPopover: SelectionPopoverControlling {
     public var onTranslate: (() -> Void)?
     public var onOptimize: (() -> Void)?
     public var onOpenSettings: (() -> Void)?
+    public var onRevealSavedImage: ((String) -> Void)?
     public var onOptimizeModeChange: ((PromptOptimizeMode) -> Void)?
     public var optimizeMode: PromptOptimizeMode = .communicationPolish
     public var copyFeedback: SelectionCopyFeedback { .idle }
@@ -261,6 +267,7 @@ public final class SelectionTranslatePanelController: SelectionPopoverControllin
     public var onTranslate: (() -> Void)?
     public var onOptimize: (() -> Void)?
     public var onOpenSettings: (() -> Void)?
+    public var onRevealSavedImage: ((String) -> Void)?
     public var onOptimizeModeChange: ((PromptOptimizeMode) -> Void)?
     public var optimizeMode: PromptOptimizeMode {
         get { chrome.optimizeMode }
@@ -372,6 +379,10 @@ public final class SelectionTranslatePanelController: SelectionPopoverControllin
                 onCopyOriginal: { [weak self] in self?.copyCurrentOriginal() },
                 onTranslate: { [weak self] in self?.onTranslate?() },
                 onOptimize: { [weak self] in self?.onOptimize?() },
+                onRevealSavedImage: { [weak self] path in
+                    self?.onRevealSavedImage?(path)
+                    self?.dismiss()
+                },
                 onOpenSettings: { [weak self] in
                     self?.onOpenSettings?()
                     self?.dismiss()

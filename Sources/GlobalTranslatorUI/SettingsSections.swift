@@ -233,12 +233,12 @@ struct ScreenshotTranslateSection: View {
                     hint: "翻译成功后自动将译文写入剪贴板，默认关闭"
                 )
                 GTSettingsToggleRow(
-                    title: "保存截图",
+                    title: "翻译时自动保存",
                     isOn: Binding(
                         get: { viewModel.saveScreenshotImage },
                         set: { viewModel.setSaveScreenshotImage($0) }
                     ),
-                    hint: "截图后把拖选区域存成 PNG 文件，默认关闭"
+                    hint: "截图翻译后自动将选区存成 PNG 到下方保存位置，默认关闭"
                 )
                 GTSettingsToggleRow(
                     title: "复制截图",
@@ -257,28 +257,44 @@ struct ScreenshotTranslateSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if viewModel.saveScreenshotImage {
-                GTLabeledControl(title: "保存位置") {
-                    HStack(spacing: GTSpacing.xSmall) {
-                        Text(SelectionTranslateSupport.displayPath(viewModel.screenshotSaveDirectory))
-                            .font(GTType.caption)
-                            .foregroundStyle(GTColor.secondaryText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .accessibilityLabel("截图保存位置")
-                            .accessibilityValue(SelectionTranslateSupport.displayPath(viewModel.screenshotSaveDirectory))
+            GTLabeledControl(title: "保存位置") {
+                VStack(alignment: .leading, spacing: GTSpacing.xxSmall) {
+                    Text(SelectionTranslateSupport.displayPath(viewModel.screenshotSaveDirectory))
+                        .font(GTType.caption)
+                        .foregroundStyle(GTColor.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .help(viewModel.screenshotSaveDirectory)
+                        .accessibilityLabel("截图保存位置")
+                        .accessibilityValue(SelectionTranslateSupport.displayPath(viewModel.screenshotSaveDirectory))
+                    HStack(spacing: GTSpacing.xxSmall) {
                         Button("选择…") {
                             viewModel.chooseScreenshotSaveDirectory()
                         }
                         .buttonStyle(GTSecondaryPillButtonStyle())
                         .accessibilityHint("选择截图保存文件夹")
+
+                        Button("打开") {
+                            viewModel.openScreenshotSaveDirectory()
+                        }
+                        .buttonStyle(GTSecondaryPillButtonStyle())
+                        .accessibilityLabel("打开截图保存文件夹")
+                        .accessibilityHint("在访达中打开当前截图保存文件夹")
+
+                        if !viewModel.isUsingDefaultScreenshotSaveDirectory {
+                            Button("恢复默认") {
+                                viewModel.resetScreenshotSaveDirectory()
+                            }
+                            .buttonStyle(GTSecondaryPillButtonStyle())
+                            .accessibilityHint("将截图保存位置恢复为默认的图片文件夹")
+                        }
                     }
                 }
             }
 
-            Text("拖选屏幕区域后在本机识别文字并翻译；需要屏幕录制权限。")
+            Text("拖选屏幕区域后可标注、保存（⌘S / ⇧⌘S 另存为）或本机识别文字并翻译；需要屏幕录制权限。")
                 .font(GTType.caption)
                 .foregroundStyle(GTColor.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)

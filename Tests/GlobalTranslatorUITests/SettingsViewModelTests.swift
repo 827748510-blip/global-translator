@@ -20,6 +20,8 @@ private final class SpyActions: SettingsActions {
     var saveScreenshotImageValues: [Bool] = []
     var copyScreenshotImageValues: [Bool] = []
     var chooseScreenshotSaveDirectoryCount = 0
+    var openScreenshotSaveDirectoryCount = 0
+    var resetScreenshotSaveDirectoryCount = 0
     var screenshotHotkeys: [KeyboardShortcutSpec] = []
     var beginHotkeyRecordingCount = 0
     var cancelHotkeyRecordingCount = 0
@@ -75,6 +77,14 @@ private final class SpyActions: SettingsActions {
 
     func chooseScreenshotSaveDirectory() {
         chooseScreenshotSaveDirectoryCount += 1
+    }
+
+    func openScreenshotSaveDirectory() {
+        openScreenshotSaveDirectoryCount += 1
+    }
+
+    func resetScreenshotSaveDirectory() {
+        resetScreenshotSaveDirectoryCount += 1
     }
 
     func setScreenshotTranslateHotkey(_ spec: KeyboardShortcutSpec) {
@@ -326,6 +336,15 @@ struct SettingsViewModelTests {
         #expect(actions.copyScreenshotImageValues == [true])
         viewModel.chooseScreenshotSaveDirectory()
         #expect(actions.chooseScreenshotSaveDirectoryCount == 1)
+        #expect(viewModel.isUsingDefaultScreenshotSaveDirectory)
+        viewModel.screenshotSaveDirectory = "/tmp/custom-shots"
+        #expect(!viewModel.isUsingDefaultScreenshotSaveDirectory)
+        viewModel.openScreenshotSaveDirectory()
+        #expect(actions.openScreenshotSaveDirectoryCount == 1)
+        viewModel.resetScreenshotSaveDirectory()
+        #expect(actions.resetScreenshotSaveDirectoryCount == 1)
+        viewModel.screenshotSaveDirectory = AppConfiguration.defaultScreenshotSaveDirectory
+        #expect(viewModel.isUsingDefaultScreenshotSaveDirectory)
     }
 
     @Test

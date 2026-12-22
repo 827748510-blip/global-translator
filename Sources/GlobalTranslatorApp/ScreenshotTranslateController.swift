@@ -3,6 +3,7 @@ import Foundation
 import GlobalTranslatorCapture
 import GlobalTranslatorCore
 import GlobalTranslatorUI
+import UniformTypeIdentifiers
 
 /// Hotkey → region overlay → ScreenCaptureKit crop → on-device Vision OCR
 /// → the same `SelectionTranslating` path as 滑词翻译 → popover + optional copy.
@@ -21,8 +22,12 @@ public final class ScreenshotTranslateController {
     private let mouseLocation: () -> CGPoint
     private let requestScreenCapture: () -> Void
     private let imageSaver: @Sendable (Data, URL) throws -> URL
+    private let imageFileSaver: @Sendable (Data, URL, String) throws -> URL
+    private let saveAsPanelPresenter: (@MainActor (URL, String) async -> URL?)?
+    private let fileRevealer: @MainActor (String) -> Void
     private let imageCopier: @Sendable (Data) -> Void
     private let clipboardCoordinator: ClipboardBorrowCoordinator
+    private weak var activeSaveAsPanel: NSSavePanel?
 
     private var shortcut: KeyboardShortcutSpec
     private var autoCopy = false
@@ -71,6 +76,11 @@ public final class ScreenshotTranslateController {
         imageSaver: @escaping @Sendable (Data, URL) throws -> URL = { data, directory in
             try ScreenshotImageIO.save(pngData: data, to: directory)
         },
+        imageFileSaver: @escaping @Sendable (Data, URL, String) throws -> URL = { data, directory, filename in
+            try ScreenshotImageIO.save(pngData: data, to: directory, filename: filename)
+        },
+        saveAsPanelPresenter: (@MainActor (URL, String) async -> URL?)? = nil,
+        fileRevealer: @escaping @MainActor (String) -> Void = ScreenshotTranslateController.revealInFinder,
         imageCopier: @escaping @Sendable (Data) -> Void = { data in
             ScreenshotImageIO.copyToClipboard(pngData: data)
         },
@@ -90,6 +100,9 @@ public final class ScreenshotTranslateController {
         self.requestScreenCapture = requestScreenCapture
         self.shortcut = shortcut
         self.imageSaver = imageSaver
+        self.imageFileSaver = imageFileSaver
+        self.saveAsPanelPresenter = saveAsPanelPresenter
+        self.fileRevealer = fileRevealer
         self.imageCopier = imageCopier
         self.clipboardCoordinator = clipboardCoordinator
         popover.onUserDismiss = { [weak self] in
@@ -97,6 +110,9 @@ public final class ScreenshotTranslateController {
         }
         popover.onTranslate = { [weak self] in
             self?.retryCurrent()
+        }
+        popover.onRevealSavedImage = { [weak self] path in
+            self?.fileRevealer(path)
         }
         popover.onOpenSettings = { [weak self] in
             self?.onOpenSettings?()
@@ -120,8 +136,19 @@ public final class ScreenshotTranslateController {
     }
 
     public func setSaveDirectory(_ path: String) {
+        saveDirectoryPath = AppConfiguration.normalizedScreenshotSaveDirectory(path)
+    }
+
+    public static func revealInFinder(_ path: String) {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        saveDirectoryPath = trimmed.isEmpty ? AppConfiguration.defaultScreenshotSaveDirectory : trimmed
+        guard !trimmed.isEmpty else { return }
+        let fileURL = URL(fileURLWithPath: trimmed)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        } else {
+            let fallback = ScreenshotImageIO.existingDirectoryOrAncestor(for: fileURL.deletingLastPathComponent())
+            NSWorkspace.shared.open(fallback)
+        }
     }
 
     public func startHotkey() {
@@ -146,6 +173,7 @@ public final class ScreenshotTranslateController {
         hotkeyEnabled = false
         registrar.unregisterAll()
         selector.cancel()
+        cancelActiveSaveAsPanel()
         cancelPresentation()
         popover.dismiss()
     }
@@ -172,6 +200,7 @@ public final class ScreenshotTranslateController {
         if selector.isSelecting {
             selector.cancel()
         }
+        cancelActiveSaveAsPanel()
         runTask?.cancel()
         cancelPresentation()
         if isCaptureProtected() {
@@ -189,6 +218,7 @@ public final class ScreenshotTranslateController {
         if selector.isSelecting {
             selector.cancel()
         }
+        cancelActiveSaveAsPanel()
         runTask?.cancel()
         runTask = nil
         cancelPresentation()
@@ -401,6 +431,62 @@ public final class ScreenshotTranslateController {
             } catch {
                 guard isCurrent(capture) else { return }
                 logger.event("screenshot_save_failed", fields: ["status": "error"])
+                presentFailure(
+                    original: "",
+                    message: ScreenshotTranslateSupport.saveImageFailedCopy,
+                    screenFrame: rect
+                )
+            }
+            return
+
+        case .saveImageAs:
+            let exportImage = await compositedImage(cleanImage, result: result)
+            guard isCurrent(capture), !isCaptureProtected() else { return }
+            guard let data = await ScreenshotImageIO.pngDataOffMain(exportImage) else {
+                logger.event("screenshot_save_failed", fields: ["status": "encode", "mode": "save_as"])
+                presentFailure(
+                    original: "",
+                    message: ScreenshotTranslateSupport.saveImageFailedCopy,
+                    screenFrame: rect
+                )
+                return
+            }
+            guard isCurrent(capture), !isCaptureProtected() else { return }
+            let initialDirectory = URL(fileURLWithPath: saveDirectoryPath, isDirectory: true)
+            let defaultFilename = ScreenshotImageIO.defaultFilename()
+            let destinationURL: URL?
+            if let presenter = saveAsPanelPresenter {
+                destinationURL = await presenter(initialDirectory, defaultFilename)
+            } else {
+                destinationURL = await presentSystemSaveAsPanel(
+                    initialDirectory: initialDirectory,
+                    defaultFilename: defaultFilename
+                )
+            }
+            guard isCurrent(capture), !isCaptureProtected() else { return }
+            guard let destinationURL else {
+                logger.event("screenshot_save_as_cancelled", fields: [:])
+                return
+            }
+            let rawName = destinationURL.lastPathComponent
+            let filename = destinationURL.pathExtension.isEmpty ? rawName + ".png" : rawName
+            let targetDirectory = destinationURL.deletingLastPathComponent()
+            do {
+                let savedPath = try await saveImageFileData(data, to: targetDirectory, filename: filename).path
+                guard isCurrent(capture) else { return }
+                lastSavedImagePath = savedPath
+                logger.event("screenshot_saved", fields: [
+                    "annotated": result.annotations.isEmpty ? "false" : "true",
+                    "mode": "save_as"
+                ])
+                presentNoTranslationNeeded(
+                    original: "",
+                    message: ScreenshotTranslateSupport.savedImageCopy,
+                    screenFrame: rect
+                )
+            } catch {
+                guard isCurrent(capture) else { return }
+                logger.event("screenshot_save_failed", fields: ["status": "error", "mode": "save_as"])
                 presentFailure(
                     original: "",
                     message: ScreenshotTranslateSupport.saveImageFailedCopy,
@@ -871,6 +957,44 @@ public final class ScreenshotTranslateController {
         return try await Task.detached(priority: .userInitiated) {
             try saver(data, directory)
         }.value
+    }
+
+    private func saveImageFileData(_ data: Data, to directory: URL, filename: String) async throws -> URL {
+        let saver = imageFileSaver
+        return try await Task.detached(priority: .userInitiated) {
+            try saver(data, directory, filename)
+        }.value
+    }
+
+    private func cancelActiveSaveAsPanel() {
+        let panel = activeSaveAsPanel
+        activeSaveAsPanel = nil
+        panel?.cancel(nil)
+    }
+
+    private func presentSystemSaveAsPanel(initialDirectory: URL, defaultFilename: String) async -> URL? {
+        cancelActiveSaveAsPanel()
+        let panel = NSSavePanel()
+        panel.title = "截图另存为"
+        panel.prompt = "保存"
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.directoryURL = ScreenshotImageIO.existingDirectoryOrAncestor(for: initialDirectory)
+        panel.nameFieldStringValue = defaultFilename
+        activeSaveAsPanel = panel
+        NSApplication.shared.activate()
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            panel.begin { [weak self, panel] response in
+                guard !resumed else { return }
+                resumed = true
+                if let self, self.activeSaveAsPanel === panel {
+                    self.activeSaveAsPanel = nil
+                }
+                continuation.resume(returning: response == .OK ? panel.url : nil)
+            }
+        }
     }
 
     /// 弹层内容带上「已保存到 …」路径提示与剪贴板保护提示。

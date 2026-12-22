@@ -484,4 +484,31 @@ struct SelectionTranslatePopoverTests {
         #expect(panel.containsOwnedUI(at: CGPoint(x: 150, y: 250), windows: []))
         #expect(!panel.containsOwnedUI(at: CGPoint(x: 500, y: 500), windows: []))
     }
+
+    @Test
+    func revealSavedImageActionStateAndCallbackForwarding() {
+        var content = SelectionPopoverContent.noTranslationNeeded(
+            original: "",
+            screenFrame: CGRect(x: 40, y: 80, width: 120, height: 40),
+            message: ScreenshotTranslateSupport.savedImageCopy
+        ).asScreenshotResult()
+        #expect(!content.showsRevealSavedImageAction)
+        #expect(!content.showsActionButtons)
+
+        let savedPath = "/tmp/gt-shots/example.png"
+        content.savedImagePath = savedPath
+        #expect(content.showsRevealSavedImageAction)
+        #expect(content.showsActionButtons)
+
+        var revealed: [String] = []
+        let controller = SelectionTranslatePanelController(
+            visibleFramesProvider: { [CGRect(x: 0, y: 0, width: 1440, height: 875)] },
+            pasteboardWriter: { _ in }
+        )
+        controller.onRevealSavedImage = { revealed.append($0) }
+        controller.show(content)
+        controller.onRevealSavedImage?(savedPath)
+        #expect(revealed == [savedPath])
+        controller.dismiss()
+    }
 }

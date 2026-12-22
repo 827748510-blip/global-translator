@@ -85,6 +85,7 @@ public enum ScreenshotSelectionAction: String, Equatable, Sendable {
     case extractText
     case copyImage
     case saveImage
+    case saveImageAs
 }
 
 public struct ScreenshotSelectionResult: Equatable, Sendable {

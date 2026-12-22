@@ -16,6 +16,8 @@ private final class RenderActions: SettingsActions {
     func setSaveScreenshotImage(_ enabled: Bool) {}
     func setCopyScreenshotImage(_ enabled: Bool) {}
     func chooseScreenshotSaveDirectory() {}
+    func openScreenshotSaveDirectory() {}
+    func resetScreenshotSaveDirectory() {}
     func setScreenshotTranslateHotkey(_ spec: KeyboardShortcutSpec) {}
     func beginScreenshotHotkeyRecording() {}
     func cancelScreenshotHotkeyRecording() {}
@@ -77,6 +79,25 @@ struct GlassUIRenderTests {
         #expect(image.size.width > 0)
         #expect(image.size.height > 0)
         try Self.writeIfRequested(image, named: "gt-glass-settings-dark.png")
+    }
+
+    @Test
+    func settingsWithCustomScreenshotSaveDirectoryRendersInLightAndDarkAppearances() throws {
+        let viewModel = SettingsViewModel(actions: RenderActions())
+        viewModel.selectedTab = .translation
+        viewModel.screenshotSaveDirectory = "/Volumes/Work/Screenshots/GlobalTranslator"
+        #expect(!viewModel.isUsingDefaultScreenshotSaveDirectory)
+        for scheme in [ColorScheme.light, .dark] {
+            let view = SettingsPopoverView(viewModel: viewModel, maxHeight: 720)
+                .modifier(GTSettingsPanelChrome(cornerRadius: GTRadius.card))
+                .colorScheme(scheme)
+            let image = try Self.renderHostingView(
+                view,
+                appearance: scheme == .dark ? .darkAqua : .aqua
+            )
+            #expect(image.size.width == GTPopoverMetrics.width)
+            #expect(image.size.height > 0)
+        }
     }
 
     @Test
@@ -195,6 +216,38 @@ struct GlassUIRenderTests {
             screenshot.frames,
             names: ["copyOriginal", "copy"],
             detail: screenshot.tree
+        )
+
+        var standaloneSaved = SelectionPopoverContent.noTranslationNeeded(
+            original: "",
+            screenFrame: .zero,
+            message: ScreenshotTranslateSupport.savedImageCopy
+        ).asScreenshotResult()
+        standaloneSaved.savedImagePath = "/tmp/gt-shots/standalone.png"
+        let standaloneSurface = Self.actionSurfaceFrames(in: SelectionTranslatePopoverView(
+            content: standaloneSaved,
+            chrome: SelectionPopoverChrome()
+        ))
+        Self.expectActionSurfacesFillRow(
+            standaloneSurface.frames,
+            names: ["revealSavedImage"],
+            detail: standaloneSurface.tree
+        )
+
+        var translatedSaved = SelectionPopoverContent.translated(
+            original: "Hello world",
+            translation: "你好，世界",
+            screenFrame: .zero
+        ).asScreenshotResult()
+        translatedSaved.savedImagePath = "/tmp/gt-shots/translated.png"
+        let translatedSavedSurface = Self.actionSurfaceFrames(in: SelectionTranslatePopoverView(
+            content: translatedSaved,
+            chrome: SelectionPopoverChrome()
+        ))
+        Self.expectActionSurfacesFillRow(
+            translatedSavedSurface.frames,
+            names: ["copyOriginal", "copy", "revealSavedImage"],
+            detail: translatedSavedSurface.tree
         )
     }
 
