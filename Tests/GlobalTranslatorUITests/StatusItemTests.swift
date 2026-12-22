@@ -16,6 +16,8 @@ private final class StatusItemTestActions: SettingsActions {
     func setSaveScreenshotImage(_ enabled: Bool) {}
     func setCopyScreenshotImage(_ enabled: Bool) {}
     func chooseScreenshotSaveDirectory() {}
+    func openScreenshotSaveDirectory() {}
+    func resetScreenshotSaveDirectory() {}
     func setScreenshotTranslateHotkey(_ spec: KeyboardShortcutSpec) {}
     func beginScreenshotHotkeyRecording() {}
     func cancelScreenshotHotkeyRecording() {}

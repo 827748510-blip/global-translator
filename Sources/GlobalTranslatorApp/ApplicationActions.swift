@@ -162,14 +162,14 @@ extension ApplicationController {
         screenshotDirectoryPicker = nil
         let panel = NSOpenPanel()
         panel.title = "选择截图保存位置"
-        panel.message = "截图翻译保存的图片会放到这个文件夹；不存在时会自动创建。"
+        panel.message = "截图保存和自动存图都会放到这个文件夹；不存在时会自动创建。"
         panel.prompt = "选择文件夹"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
         let current = URL(fileURLWithPath: configuration.screenshotSaveDirectory, isDirectory: true)
-        panel.directoryURL = FileManager.default.fileExists(atPath: current.path) ? current : current.deletingLastPathComponent()
+        panel.directoryURL = ScreenshotImageIO.existingDirectoryOrAncestor(for: current)
         screenshotDirectoryPicker = panel
         let completion: (NSApplication.ModalResponse) -> Void = { [weak self, panel] response in
             guard let self else { return }
@@ -188,9 +188,25 @@ extension ApplicationController {
         panel.begin(completionHandler: completion)
     }
 
+    public func openScreenshotSaveDirectory() {
+        guard started else { return }
+        let target = URL(fileURLWithPath: configuration.screenshotSaveDirectory, isDirectory: true)
+        do {
+            try ScreenshotImageIO.ensureDirectory(at: target)
+            NSWorkspace.shared.open(target)
+        } catch {
+            let fallback = ScreenshotImageIO.existingDirectoryOrAncestor(for: target)
+            NSWorkspace.shared.open(fallback)
+        }
+    }
+
+    public func resetScreenshotSaveDirectory() {
+        guard started else { return }
+        setScreenshotSaveDirectory(AppConfiguration.defaultScreenshotSaveDirectory)
+    }
+
     public func setScreenshotSaveDirectory(_ path: String) {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolved = trimmed.isEmpty ? AppConfiguration.defaultScreenshotSaveDirectory : trimmed
+        let resolved = AppConfiguration.normalizedScreenshotSaveDirectory(path)
         configuration.screenshotSaveDirectory = resolved
         viewModel.screenshotSaveDirectory = resolved
         screenshotTranslate?.setSaveDirectory(resolved)

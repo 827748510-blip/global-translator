@@ -217,7 +217,7 @@ struct ScreenshotAnnotationToolbarView: View {
             iconButton(
                 systemImage: "square.and.arrow.down",
                 label: "保存截图",
-                hint: "保存截图到文件夹 (⌘S)",
+                hint: "保存截图到文件夹 (⌘S)，⇧⌘S 另存为",
                 isDisabled: false,
                 action: onSave
             )

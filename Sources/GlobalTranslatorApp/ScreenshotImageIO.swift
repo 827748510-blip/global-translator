@@ -50,14 +50,7 @@ public enum ScreenshotImageIO {
         return try save(pngData: data, to: directory, filename: filename)
     }
 
-    /// 已编码的 PNG 直接落盘：截图路径只编码一次，保存与复制共用同一份数据。
-    public static func save(
-        pngData data: Data,
-        to directory: URL,
-        filename: String? = nil
-    ) throws -> URL {
-        let name = filename ?? defaultFilename()
-        try validateFilename(name)
+    public static func ensureDirectory(at directory: URL) throws {
         var existingDirStat = Darwin.stat()
         let dirExisted = Darwin.lstat(directory.path, &existingDirStat) == 0
         if dirExisted {
@@ -77,6 +70,37 @@ public enum ScreenshotImageIO {
             }
             _ = Darwin.chmod(directory.path, 0o700)
         }
+    }
+
+    public static func existingDirectoryOrAncestor(for directory: URL) -> URL {
+        var candidate = directory.standardizedFileURL
+        let fileManager = FileManager.default
+        while true {
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+               isDirectory.boolValue {
+                return candidate
+            }
+            if candidate.path == "/" {
+                return fileManager.homeDirectoryForCurrentUser
+            }
+            let parent = candidate.deletingLastPathComponent().standardizedFileURL
+            if parent.path == candidate.path {
+                return fileManager.homeDirectoryForCurrentUser
+            }
+            candidate = parent
+        }
+    }
+
+    /// 已编码的 PNG 直接落盘：截图路径只编码一次，保存与复制共用同一份数据。
+    public static func save(
+        pngData data: Data,
+        to directory: URL,
+        filename: String? = nil
+    ) throws -> URL {
+        let name = filename ?? defaultFilename()
+        try validateFilename(name)
+        try ensureDirectory(at: directory)
 
         let url = directory.appendingPathComponent(name, isDirectory: false)
         try ensureNoSymlink(at: url.path)

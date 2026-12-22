@@ -44,6 +44,7 @@ public struct SelectionTranslatePopoverView: View {
     var onCopyOriginal: () -> Void = {}
     var onTranslate: () -> Void = {}
     var onOptimize: () -> Void = {}
+    var onRevealSavedImage: (String) -> Void = { _ in }
     var onOpenSettings: () -> Void = {}
     var onOptimizeModeChange: (PromptOptimizeMode) -> Void = { _ in }
 
@@ -56,6 +57,7 @@ public struct SelectionTranslatePopoverView: View {
         onCopyOriginal: @escaping () -> Void = {},
         onTranslate: @escaping () -> Void = {},
         onOptimize: @escaping () -> Void = {},
+        onRevealSavedImage: @escaping (String) -> Void = { _ in },
         onOpenSettings: @escaping () -> Void = {},
         onOptimizeModeChange: @escaping (PromptOptimizeMode) -> Void = { _ in }
     ) {
@@ -67,6 +69,7 @@ public struct SelectionTranslatePopoverView: View {
         self.onCopyOriginal = onCopyOriginal
         self.onTranslate = onTranslate
         self.onOptimize = onOptimize
+        self.onRevealSavedImage = onRevealSavedImage
         self.onOpenSettings = onOpenSettings
         self.onOptimizeModeChange = onOptimizeModeChange
     }
@@ -77,6 +80,7 @@ public struct SelectionTranslatePopoverView: View {
         onCopyOriginal: @escaping () -> Void = {},
         onTranslate: @escaping () -> Void = {},
         onOptimize: @escaping () -> Void = {},
+        onRevealSavedImage: @escaping (String) -> Void = { _ in },
         onOpenSettings: @escaping () -> Void = {},
         onOptimizeModeChange: @escaping (PromptOptimizeMode) -> Void = { _ in }
     ) {
@@ -88,6 +92,7 @@ public struct SelectionTranslatePopoverView: View {
         self.onCopyOriginal = onCopyOriginal
         self.onTranslate = onTranslate
         self.onOptimize = onOptimize
+        self.onRevealSavedImage = onRevealSavedImage
         self.onOpenSettings = onOpenSettings
         self.onOptimizeModeChange = onOptimizeModeChange
     }
@@ -264,6 +269,23 @@ public struct SelectionTranslatePopoverView: View {
                         )
                         .accessibilityLabel(copyTitle)
                         .accessibilityHint(chrome.copyFeedback == .idle ? "将结果复制到剪贴板 (⌘C)" : copyTitle)
+                    }
+                    if content.showsRevealSavedImageAction, let savedPath = content.savedImagePath {
+                        let isStandalone = !content.showsTranslateAction
+                            && !content.showsOptimizeAction
+                            && !content.allowsCopyOriginal
+                            && !content.allowsCopy
+                            && !content.showsOpenSettingsAction
+                        SelectionPopoverActionButton(
+                            title: isStandalone ? "在访达中显示" : "访达显示",
+                            systemImage: "folder",
+                            isPrimary: isStandalone,
+                            isDisabled: false,
+                            markerName: "revealSavedImage",
+                            action: { onRevealSavedImage(savedPath) }
+                        )
+                        .accessibilityLabel("在访达中显示截图")
+                        .accessibilityHint("在访达中打开并定位已保存的截图文件")
                     }
                     if content.showsOpenSettingsAction {
                         SelectionPopoverActionButton(

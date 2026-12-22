@@ -906,6 +906,117 @@ struct ScreenshotTranslateControllerTests {
     }
 
     @Test
+    func saveAsActionSavesToChosenDestinationWithoutChangingDefaultAndRevealsInFinder() async throws {
+        let savedDestinations = OSAllocatedUnfairLock<[(dir: URL, filename: String, data: Data)]>(initialState: [])
+        let defaultSavedDirs = OSAllocatedUnfairLock<[URL]>(initialState: [])
+        let presenterInitialDirs = OSAllocatedUnfairLock<[URL]>(initialState: [])
+        var revealedPaths: [String] = []
+        let cleanImage = try #require(makeSolidTestImage(width: 100, height: 60))
+        let cleanPNG = try #require(ScreenshotImageIO.pngData(cleanImage))
+        let annotation = ScreenshotAnnotationItem(
+            kind: .rectangle(rect: CGRect(x: 8, y: 8, width: 40, height: 30), lineWidth: 3),
+            color: .red
+        )
+        let configuredDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gt-default-\(UUID().uuidString)", isDirectory: true)
+        let chosenDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gt-save-as-\(UUID().uuidString)", isDirectory: true)
+        let chosenURL = chosenDir.appendingPathComponent("custom-name")
+
+        let selector = FakeRegionSelector()
+        selector.result = .completed(
+            ScreenshotSelectionResult(
+                rect: CGRect(x: 40, y: 80, width: 100, height: 60),
+                annotations: [annotation],
+                action: .saveImageAs
+            )
+        )
+        let popover = FakeSelectionPopover()
+        let logger = RecordingLogger()
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: FakeRegionCapturer(image: cleanImage),
+            ocr: FakeRegionOCR(),
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: logger,
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { StubSelectionTranslator() },
+            backendReadiness: { .ready },
+            imageSaver: { _, dir in
+                defaultSavedDirs.withLock { $0.append(dir) }
+                return dir.appendingPathComponent("default-shot.png")
+            },
+            imageFileSaver: { data, dir, filename in
+                savedDestinations.withLock { $0.append((dir: dir, filename: filename, data: data)) }
+                return dir.appendingPathComponent(filename)
+            },
+            saveAsPanelPresenter: { initialDir, _ in
+                presenterInitialDirs.withLock { $0.append(initialDir) }
+                return chosenURL
+            },
+            fileRevealer: { revealedPaths.append($0) }
+        )
+        controller.setSaveDirectory(configuredDir.path)
+        controller.handleHotkey()
+
+        try await waitUntil { popover.currentContent?.status == .noTranslationNeeded }
+        #expect(presenterInitialDirs.withLock { $0.map(\.path) } == [configuredDir.standardizedFileURL.path])
+        let record = try #require(savedDestinations.withLock { $0.first })
+        #expect(record.dir.standardizedFileURL.path == chosenDir.standardizedFileURL.path)
+        #expect(record.filename == "custom-name.png")
+        #expect(record.data != cleanPNG)
+        let expectedPath = chosenDir.appendingPathComponent("custom-name.png").path
+        #expect(popover.currentContent?.savedImagePath == expectedPath)
+        #expect(popover.currentContent?.displayTranslation == ScreenshotTranslateSupport.savedImageCopy)
+
+        popover.simulateRevealSavedImage()
+        #expect(revealedPaths == [expectedPath])
+        #expect(!popover.isVisible)
+
+        // Subsequent instant save still uses the configured default directory.
+        selector.result = .completed(
+            ScreenshotSelectionResult(rect: CGRect(x: 40, y: 80, width: 100, height: 60), action: .saveImage)
+        )
+        controller.handleHotkey()
+        try await waitUntil { defaultSavedDirs.withLock { $0.count == 1 } }
+        #expect(defaultSavedDirs.withLock { $0.first?.standardizedFileURL.path } == configuredDir.standardizedFileURL.path)
+    }
+
+    @Test
+    func saveAsCancellationReturnsSilentlyWithoutSavingOrShowingError() async throws {
+        let savedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let cleanImage = try #require(makeSolidTestImage(width: 80, height: 60))
+        let selector = FakeRegionSelector()
+        selector.result = .completed(
+            ScreenshotSelectionResult(rect: CGRect(x: 10, y: 20, width: 80, height: 60), action: .saveImageAs)
+        )
+        let popover = FakeSelectionPopover()
+        let logger = RecordingLogger()
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: FakeRegionCapturer(image: cleanImage),
+            ocr: FakeRegionOCR(),
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: logger,
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { StubSelectionTranslator() },
+            backendReadiness: { .ready },
+            imageFileSaver: { _, dir, filename in
+                savedCount.withLock { $0 += 1 }
+                return dir.appendingPathComponent(filename)
+            },
+            saveAsPanelPresenter: { _, _ in nil }
+        )
+        controller.handleHotkey()
+        try await waitUntil { logger.records.contains { $0.0 == "screenshot_save_as_cancelled" } }
+        #expect(savedCount.withLock { $0 } == 0)
+        #expect(!popover.isVisible)
+        #expect(popover.shown.isEmpty)
+    }
+
+    @Test
     func translateActionWithAnnotationsSendsCleanImageToOCRWhileExportingAnnotatedPNG() async throws {
         let copiedImages = OSAllocatedUnfairLock<[Data]>(initialState: [])
         let cleanImage = try #require(makeSolidTestImage(width: 120, height: 80))

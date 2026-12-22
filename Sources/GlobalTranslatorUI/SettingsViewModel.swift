@@ -245,8 +245,21 @@ public final class SettingsViewModel {
         actions.setCopyScreenshotImage(enabled)
     }
 
+    public var isUsingDefaultScreenshotSaveDirectory: Bool {
+        AppConfiguration.normalizedScreenshotSaveDirectory(screenshotSaveDirectory)
+            == AppConfiguration.normalizedScreenshotSaveDirectory(AppConfiguration.defaultScreenshotSaveDirectory)
+    }
+
     public func chooseScreenshotSaveDirectory() {
         actions.chooseScreenshotSaveDirectory()
+    }
+
+    public func openScreenshotSaveDirectory() {
+        actions.openScreenshotSaveDirectory()
+    }
+
+    public func resetScreenshotSaveDirectory() {
+        actions.resetScreenshotSaveDirectory()
     }
 
     public func beginRecordingScreenshotHotkey() {

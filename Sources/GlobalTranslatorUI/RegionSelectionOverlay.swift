@@ -1493,9 +1493,17 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         guard case .editing = phase else {
             return false
         }
-        if modifiers == [.command, .shift], characters == "z" {
-            redoLastAnnotation()
-            return true
+        if modifiers == [.command, .shift] {
+            switch characters {
+            case "z":
+                redoLastAnnotation()
+                return true
+            case "s":
+                confirmSelection(action: .saveImageAs)
+                return true
+            default:
+                return false
+            }
         }
         if modifiers == .command {
             if keyCode == 36 || keyCode == 76 {

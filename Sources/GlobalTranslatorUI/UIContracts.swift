@@ -180,6 +180,10 @@ public protocol SettingsActions: AnyObject {
     func setCopyScreenshotImage(_ enabled: Bool)
     /// Opens a native folder picker and persists the screenshot save directory.
     func chooseScreenshotSaveDirectory()
+    /// Opens the configured screenshot save directory in Finder, creating it if needed.
+    func openScreenshotSaveDirectory()
+    /// Resets the screenshot save directory back to the default Pictures subfolder.
+    func resetScreenshotSaveDirectory()
     func setScreenshotTranslateHotkey(_ spec: KeyboardShortcutSpec)
     func beginScreenshotHotkeyRecording()
     func cancelScreenshotHotkeyRecording()

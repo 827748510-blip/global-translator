@@ -649,6 +649,8 @@ final class FakeSelectionPopover: SelectionPopoverControlling {
     var onUserDismiss: (() -> Void)?
     var onTranslate: (() -> Void)?
     var onOptimize: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
+    var onRevealSavedImage: ((String) -> Void)?
     var onOptimizeModeChange: ((PromptOptimizeMode) -> Void)?
     var optimizeMode: PromptOptimizeMode = .communicationPolish
     var extraInteractionFrames: [CGRect] = []
@@ -673,6 +675,11 @@ final class FakeSelectionPopover: SelectionPopoverControlling {
         dismiss()
     }
     func simulateTranslate() { onTranslate?() }
+    func simulateRevealSavedImage() {
+        guard let path = currentContent?.savedImagePath else { return }
+        onRevealSavedImage?(path)
+        dismiss()
+    }
     func simulateOptimize() { onOptimize?() }
     func simulateOptimizeMode(_ mode: PromptOptimizeMode) {
         optimizeMode = mode

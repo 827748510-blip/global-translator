@@ -108,4 +108,23 @@ struct ScreenshotConfigurationTests {
         #expect(SelectionTranslateSupport.displayPath(home + "/Pictures/x") == "~/Pictures/x")
         #expect(SelectionTranslateSupport.displayPath("/tmp/x") == "/tmp/x")
     }
+
+    @Test
+    func normalizedScreenshotSaveDirectoryExpandsTildeAndFallsBackOnBlank() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        #expect(AppConfiguration.normalizedScreenshotSaveDirectory("~/Desktop/shots") == home + "/Desktop/shots")
+        #expect(AppConfiguration.normalizedScreenshotSaveDirectory("   ") == AppConfiguration.defaultScreenshotSaveDirectory)
+        #expect(AppConfiguration.normalizedScreenshotSaveDirectory("/tmp/gt-shots") == "/tmp/gt-shots")
+    }
+
+    @Test
+    func existingDirectoryOrAncestorWalksUpFromMissingNestedDirectories() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gt-ancestor-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let missing = root.appendingPathComponent("a/b/c", isDirectory: true)
+        let resolved = ScreenshotImageIO.existingDirectoryOrAncestor(for: missing)
+        #expect(resolved.standardizedFileURL.path == root.standardizedFileURL.path)
+    }
 }
