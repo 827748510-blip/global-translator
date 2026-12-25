@@ -2,7 +2,6 @@ import Foundation
 
 public extension PermissionSnapshot {
     func validateCapture(source: CaptureSource? = nil) throws {
-        if source == .pageText { return }
         if secureInputEnabled { throw CaptureError.protected(.secureInput) }
         if sessionLocked { throw CaptureError.protected(.sessionLocked) }
         switch source {

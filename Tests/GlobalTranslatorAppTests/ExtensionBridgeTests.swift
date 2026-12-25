@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import Testing
@@ -81,11 +82,12 @@ struct ExtensionBridgeServerTests {
         #expect(source.contains("function enqueueBridgeFetch("))
         #expect(source.contains("importScripts(\"bridge-queue.js\")"))
         #expect(source.contains("message.lane === \"video\""))
-        #expect(source.contains("enqueueBridgeFetch(() =>"))
+        #expect(source.contains("enqueueBridgeFetch((signal) =>"))
         #expect(source.contains("retry: Array.isArray(payload.retry) ? payload.retry : []"))
         #expect(source.contains("payload.videoTranslateEnabled === true"))
         #expect(source.contains("message.type === \"ping\""))
         #expect(!source.contains("enqueueBridgeFetch(() =>\n      fetch(ENDPOINT + \"/health\""))
+        #expect(!source.contains("enqueueBridgeFetch((signal) =>\n      fetch(ENDPOINT + \"/health\""))
     }
 
     @Test
@@ -471,6 +473,161 @@ struct ExtensionBridgeServerTests {
                                  origin: ExtensionBridgeServer.allowedOrigin, body: tooMany)
         let (_, response) = try await URLSession(configuration: .ephemeral).data(for: urlRequest)
         #expect((response as? HTTPURLResponse)?.statusCode == 400)
+    }
+
+    @Test
+    func translateTimeoutReturns504AndClearsConnectionTable() async throws {
+        let server = ExtensionBridgeServer(port: 0) { _ in
+            try await Task.sleep(for: .seconds(30))
+            return ExtensionBridgeTranslation(translations: [])
+        }
+        server.setTranslateTimeoutForTesting(0.15)
+        server.start()
+        defer { server.stop() }
+        let port = try await #require(waitForPort(server))
+
+        let body = try JSONSerialization.data(withJSONObject: ["texts": ["hello"]])
+        let urlRequest = request(
+            port,
+            method: "POST",
+            path: "/translate",
+            origin: ExtensionBridgeServer.allowedOrigin,
+            body: body
+        )
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: urlRequest)
+        let http = try #require(response as? HTTPURLResponse)
+        #expect(http.statusCode == 504)
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["error"] as? String == "timeout")
+        #expect(object["code"] as? String == "translate_timeout")
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if server.trackedConnectionCount == 0,
+               server.activeTranslateTaskCount == 0,
+               server.activeTranslateCount == 0 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(server.trackedConnectionCount == 0)
+        #expect(server.activeTranslateTaskCount == 0)
+        #expect(server.activeTranslateCount == 0)
+    }
+
+    @Test
+    func clientDisconnectCancelsInFlightTranslateAndClearsConnectionTable() async throws {
+        actor DisconnectSignal {
+            private(set) var started = false
+            private(set) var cancelled = false
+            private var startWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func markStarted() {
+                started = true
+                let waiters = startWaiters
+                startWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+
+            func markCancelled() {
+                cancelled = true
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { continuation in
+                    startWaiters.append(continuation)
+                }
+            }
+        }
+
+        let signal = DisconnectSignal()
+        let server = ExtensionBridgeServer(port: 0) { _ in
+            await signal.markStarted()
+            do {
+                try await Task.sleep(for: .seconds(30))
+                return ExtensionBridgeTranslation(translations: [])
+            } catch {
+                await signal.markCancelled()
+                throw error
+            }
+        }
+        server.start()
+        defer { server.stop() }
+        let port = try await #require(waitForPort(server))
+
+        let body = try JSONSerialization.data(withJSONObject: ["texts": ["hello"]])
+        let urlRequest = request(
+            port,
+            method: "POST",
+            path: "/translate",
+            origin: ExtensionBridgeServer.allowedOrigin,
+            body: body
+        )
+        let session = URLSession(configuration: .ephemeral)
+        let clientTask = Task {
+            _ = try? await session.data(for: urlRequest)
+        }
+        await signal.waitUntilStarted()
+        clientTask.cancel()
+        session.invalidateAndCancel()
+        await clientTask.value
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if await signal.cancelled,
+               server.trackedConnectionCount == 0,
+               server.activeTranslateTaskCount == 0,
+               server.activeTranslateCount == 0 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await signal.cancelled)
+        #expect(server.trackedConnectionCount == 0)
+        #expect(server.activeTranslateTaskCount == 0)
+        #expect(server.activeTranslateCount == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func captureErrorMapsTo503AndClearsConnectionTable(secureInput: Bool) async throws {
+        let server = ExtensionBridgeServer(port: 0) { _ in
+            throw CaptureError.protected(secureInput ? .secureInput : .sessionLocked)
+        }
+        server.start()
+        defer { server.stop() }
+        let port = try await #require(waitForPort(server))
+
+        let body = try JSONSerialization.data(withJSONObject: ["texts": ["hello"]])
+        let urlRequest = request(
+            port,
+            method: "POST",
+            path: "/translate",
+            origin: ExtensionBridgeServer.allowedOrigin,
+            body: body
+        )
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: urlRequest)
+        let http = try #require(response as? HTTPURLResponse)
+        #expect(http.statusCode == 503)
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["error"] as? String == "capture blocked")
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if server.trackedConnectionCount == 0,
+               server.activeTranslateTaskCount == 0,
+               server.activeTranslateCount == 0 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(server.trackedConnectionCount == 0)
+        #expect(server.activeTranslateTaskCount == 0)
+        #expect(server.activeTranslateCount == 0)
     }
 }
 
@@ -1207,5 +1364,588 @@ struct ExtensionBridgeSecurityHardeningTests {
         ])
         #expect(result.retryIndexes == [1])
         session.stop()
+    }
+
+    @MainActor
+    @Test(arguments: [true, false])
+    func bridgeTextsBlockSecureInputAndSessionLockForLocalAndCloud(secureInput: Bool) async {
+        actor CountingCoordinator: TranslationCoordinating {
+            private(set) var calls = 0
+            func selectBackend(kind: BackendKind, modelIdentifier: String) async {}
+            func clearCache() async {}
+            func cancelPendingRequests() async {}
+            func translate(
+                snapshot: CaptureSnapshot,
+                backend: BackendKind,
+                modelIdentifier: String,
+                visionFallbackEnabled: Bool
+            ) async throws -> EngineOutput {
+                calls += 1
+                return EngineOutput(
+                    windowRevision: snapshot.descriptor.revision,
+                    translations: [],
+                    metrics: EngineMetrics(
+                        inputRegionCount: 0,
+                        eligibleRegionCount: 0,
+                        cacheHitCount: 0,
+                        batchCount: 0,
+                        translatedRegionCount: 0,
+                        durationMilliseconds: 0,
+                        status: .success
+                    )
+                )
+            }
+        }
+
+        let expectedError = CaptureError.protected(secureInput ? .secureInput : .sessionLocked)
+        for kind in [BackendKind.local, .deepSeekCloud] {
+            let coordinator = CountingCoordinator()
+            let permissions = FakePermissionController(snapshot: PermissionSnapshot(
+                accessibilityTrusted: true,
+                screenCaptureAuthorized: true,
+                secureInputEnabled: secureInput,
+                sessionLocked: !secureInput
+            ))
+            let session = TranslationSession(
+                monitor: FakeWindowMonitor(),
+                capture: FakeCapturePipeline(),
+                overlay: FakeOverlay(),
+                permissions: permissions,
+                coordinatorFactory: { _, _ in coordinator },
+                schedulerFactory: { _, _, _ in NoopTranslationScheduler() },
+                logger: NullAppRuntimeLogger(),
+                statusHandler: { _ in }
+            )
+            session.configure(
+                backends: [],
+                backend: kind,
+                model: "test",
+                visionFallbackEnabled: false
+            )
+            session.setBridgeActive(true)
+
+            await #expect(throws: expectedError) {
+                _ = try await session.translateBridgeTexts(["Hello world"])
+            }
+            await #expect(throws: expectedError) {
+                _ = try await session.translateBridgeTexts(["已经是中文"])
+            }
+            #expect(await coordinator.calls == 0)
+            session.stop()
+        }
+    }
+
+    @MainActor
+    @Test(arguments: [true, false])
+    func bridgeTextsPropagateMidFlightProtectionError(secureInput: Bool) async {
+        let expectedError = CaptureError.protected(secureInput ? .secureInput : .sessionLocked)
+        actor ProtectedThrowingCoordinator: TranslationCoordinating {
+            let error: CaptureError
+            init(error: CaptureError) { self.error = error }
+            func selectBackend(kind: BackendKind, modelIdentifier: String) async {}
+            func clearCache() async {}
+            func cancelPendingRequests() async {}
+            func translate(
+                snapshot: CaptureSnapshot,
+                backend: BackendKind,
+                modelIdentifier: String,
+                visionFallbackEnabled: Bool
+            ) async throws -> EngineOutput {
+                throw error
+            }
+        }
+
+        for kind in [BackendKind.local, .deepSeekCloud] {
+            let coordinator = ProtectedThrowingCoordinator(error: expectedError)
+            let permissions = FakePermissionController(snapshot: PermissionSnapshot(
+                accessibilityTrusted: false,
+                screenCaptureAuthorized: false,
+                secureInputEnabled: false,
+                sessionLocked: false
+            ))
+            let session = TranslationSession(
+                monitor: FakeWindowMonitor(),
+                capture: FakeCapturePipeline(),
+                overlay: FakeOverlay(),
+                permissions: permissions,
+                coordinatorFactory: { _, _ in coordinator },
+                schedulerFactory: { _, _, _ in NoopTranslationScheduler() },
+                logger: NullAppRuntimeLogger(),
+                statusHandler: { _ in }
+            )
+            session.configure(
+                backends: [],
+                backend: kind,
+                model: "test",
+                visionFallbackEnabled: false
+            )
+            session.setBridgeActive(true)
+
+            await #expect(throws: expectedError) {
+                _ = try await session.translateBridgeTexts(["Hello world"])
+            }
+            session.stop()
+        }
+    }
+
+    @MainActor
+    @Test(arguments: [true, false])
+    func inPageTranslationBlocksSecureInputAndSessionLock(secureInput: Bool) async throws {
+        actor SpyInPageTranslator: InPageTranslating {
+            private(set) var extractCount = 0
+            private(set) var applyCount = 0
+
+            func isApplicable(bundleIdentifier: String, windowPID: Int32) async -> Bool {
+                true
+            }
+
+            func extract(windowRevision: UInt64) async throws -> [InPageText] {
+                extractCount += 1
+                return [InPageText(nodeID: "n1", id: UUID(), text: "Hello page")]
+            }
+
+            func apply(_ replacements: [InPageReplacement]) async throws {
+                applyCount += 1
+            }
+        }
+
+        let inPage = SpyInPageTranslator()
+        let capture = CountingCapturePipeline()
+        let logger = RecordingLogger()
+        let permissions = FakePermissionController(snapshot: PermissionSnapshot(
+            accessibilityTrusted: true,
+            screenCaptureAuthorized: true,
+            secureInputEnabled: secureInput,
+            sessionLocked: !secureInput
+        ))
+        let session = TranslationSession(
+            monitor: FakeWindowMonitor(),
+            capture: capture,
+            overlay: FakeOverlay(),
+            permissions: permissions,
+            coordinatorFactory: { _, _ in TranslatingCoordinator() },
+            schedulerFactory: { _, _, _ in NoopTranslationScheduler() },
+            logger: logger,
+            statusHandler: { _ in },
+            inPage: inPage,
+            translatedBundleIdentifiers: ["com.google.Chrome"]
+        )
+        session.configure(
+            backends: [],
+            backend: .local,
+            model: "test",
+            visionFallbackEnabled: false
+        )
+        session.start()
+        defer { session.stop() }
+        session.handleWindow(ActiveWindowDescriptor(
+            pid: 42,
+            bundleIdentifier: "com.google.Chrome",
+            windowID: 1,
+            frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            revision: 1
+        ))
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if logger.records.contains(where: { $0.0 == "capture_protected" }) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(logger.records.contains(where: { $0.0 == "capture_protected" }))
+        #expect(await inPage.extractCount == 0)
+        #expect(await inPage.applyCount == 0)
+        #expect(await capture.count == 0)
+    }
+
+    @Test
+    func healthReportsDynamicCacheRevisionAndBridgeHardeningEnforcesRFCStrictParsing() async throws {
+        let revisionBox = OSAllocatedUnfairLock(initialState: 7)
+        let server = ExtensionBridgeServer(
+            port: 0,
+            cacheRevision: { revisionBox.withLock { $0 } }
+        ) { texts in
+            ExtensionBridgeTranslation(translations: texts.map { $0 })
+        }
+        server.start()
+        defer { server.stop() }
+        let port = try await #require(waitForBridgePort(server))
+
+        // 1. /health exposes dynamic cacheRevision
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        var healthReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/health")!)
+        healthReq.httpMethod = "POST"
+        healthReq.setValue(ExtensionBridgeServer.allowedOrigin, forHTTPHeaderField: "Origin")
+        let (hData1, hRes1) = try await session.data(for: healthReq)
+        #expect((hRes1 as? HTTPURLResponse)?.statusCode == 200)
+        let hJson1 = try #require(try JSONSerialization.jsonObject(with: hData1) as? [String: Any])
+        #expect(hJson1["cacheRevision"] as? Int == 7)
+
+        revisionBox.withLock { $0 = 12 }
+        let (hData2, _) = try await session.data(for: healthReq)
+        let hJson2 = try #require(try JSONSerialization.jsonObject(with: hData2) as? [String: Any])
+        #expect(hJson2["cacheRevision"] as? Int == 12)
+
+        // 2. Reject HTTP/2.0 request line with structured application/json error
+        let badVersion = try #require(sendRawHTTP(
+            port: port,
+            raw: Data("GET /health HTTP/2.0\r\nHost: 127.0.0.1:\(port)\r\nOrigin: \(ExtensionBridgeServer.allowedOrigin)\r\n\r\n".utf8)
+        ))
+        #expect(badVersion.status == 400)
+        #expect(badVersion.contentType == "application/json")
+        #expect(badVersion.json?["code"] as? String == "bad_request")
+
+        // 3. Reject whitespace before colon in header name (RFC 9112 §5.1)
+        let badHeaderSpace = try #require(sendRawHTTP(
+            port: port,
+            raw: Data("GET /health HTTP/1.1\r\nHost : 127.0.0.1:\(port)\r\nOrigin: \(ExtensionBridgeServer.allowedOrigin)\r\n\r\n".utf8)
+        ))
+        #expect(badHeaderSpace.status == 400)
+        #expect(badHeaderSpace.contentType == "application/json")
+        #expect(badHeaderSpace.json?["code"] as? String == "bad_request")
+
+        // 4. Reject NUL byte in header block
+        var nulRaw = Data("GET /health HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nX-Test: a".utf8)
+        nulRaw.append(0x00)
+        nulRaw.append(Data("b\r\nOrigin: \(ExtensionBridgeServer.allowedOrigin)\r\n\r\n".utf8))
+        let nulRes = try #require(sendRawHTTP(port: port, raw: nulRaw))
+        #expect(nulRes.status == 400)
+        #expect(nulRes.contentType == "application/json")
+        #expect(nulRes.json?["code"] as? String == "bad_request")
+
+        // 5. Reject portless Host: 127.0.0.1 when bound to a concrete port
+        let portlessHost = try #require(sendRawHTTP(
+            port: port,
+            raw: Data("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: \(ExtensionBridgeServer.allowedOrigin)\r\n\r\n".utf8)
+        ))
+        #expect(portlessHost.status == 403)
+        #expect(portlessHost.contentType == "application/json")
+        #expect(portlessHost.json?["error"] as? String == "forbidden")
+        #expect(portlessHost.json?["code"] as? String == "invalid_host")
+    }
+
+    @Test
+    func translateEnforcesTotalCharacterCapWeightedRateLimitOptionsRateLimitAndKeepAliveCap() async throws {
+        #expect(ExtensionBridgeServer.translateRateLimitCost(textCount: 1, totalCharacters: 50) == 1.0)
+        #expect(ExtensionBridgeServer.translateRateLimitCost(textCount: 8, totalCharacters: 32_000) >= 20.0)
+
+        let server = ExtensionBridgeServer(port: 0) { texts in
+            ExtensionBridgeTranslation(translations: texts.map { $0 })
+        }
+        server.setMaxRequestsPerConnectionForTesting(2)
+        server.start()
+        defer { server.stop() }
+        let port = try await #require(waitForBridgePort(server))
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        // 1. Total characters > 32,000 rejected with 413 JSON error
+        let oversizedTexts = Array(repeating: String(repeating: "a", count: 3_500), count: 10) // 35,000 chars
+        var tooManyCharsReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/translate")!)
+        tooManyCharsReq.httpMethod = "POST"
+        tooManyCharsReq.setValue(ExtensionBridgeServer.allowedOrigin, forHTTPHeaderField: "Origin")
+        tooManyCharsReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        tooManyCharsReq.httpBody = try JSONSerialization.data(withJSONObject: ["texts": oversizedTexts])
+        let (overData, overRes) = try await session.data(for: tooManyCharsReq)
+        let overHTTP = try #require(overRes as? HTTPURLResponse)
+        #expect(overHTTP.statusCode == 413)
+        let overJSON = try #require(try JSONSerialization.jsonObject(with: overData) as? [String: Any])
+        #expect(overJSON["code"] as? String == "payload_too_large")
+
+        // 2. Character-weighted token bucket throttles back-to-back 30k-char payloads
+        let heavyTexts = Array(repeating: String(repeating: "b", count: 3_000), count: 10) // 30,000 chars -> cost ~20
+        var heavyReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/translate")!)
+        heavyReq.httpMethod = "POST"
+        heavyReq.setValue(ExtensionBridgeServer.allowedOrigin, forHTTPHeaderField: "Origin")
+        heavyReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        heavyReq.httpBody = try JSONSerialization.data(withJSONObject: ["texts": heavyTexts])
+        let (_, firstHeavyRes) = try await session.data(for: heavyReq)
+        #expect((firstHeavyRes as? HTTPURLResponse)?.statusCode == 200)
+        let (secondHeavyData, secondHeavyRes) = try await session.data(for: heavyReq)
+        #expect((secondHeavyRes as? HTTPURLResponse)?.statusCode == 429)
+        let secondHeavyJSON = try #require(try JSONSerialization.jsonObject(with: secondHeavyData) as? [String: Any])
+        #expect(secondHeavyJSON["code"] as? String == "rate_limited")
+
+        // 3. Keep-alive connection closes on the 2nd request when maxRequestsPerConnection == 2
+        let twoRequests = Data(
+            "POST /health HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: \(ExtensionBridgeServer.allowedOrigin)\r\nContent-Length: 0\r\n\r\n"
+            .utf8
+        )
+        let (firstConnHeader, secondConnHeader) = try #require(sendTwoKeepAliveRequests(port: port, request: twoRequests))
+        #expect(firstConnHeader == "keep-alive")
+        #expect(secondConnHeader == "close")
+
+        // 4. OPTIONS preflight bursts hit lightweight rate limit
+        server.setPreflightRateLimiterForTesting(capacity: 3, refillPerSecond: 0)
+        let preflightRaw = Data(
+            "OPTIONS /translate HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: \(ExtensionBridgeServer.allowedOrigin)\r\nConnection: close\r\n\r\n"
+            .utf8
+        )
+        for _ in 0..<3 {
+            let okPreflight = try #require(sendRawHTTP(port: port, raw: preflightRaw))
+            #expect(okPreflight.status == 204)
+        }
+        let throttledPreflight = try #require(sendRawHTTP(port: port, raw: preflightRaw))
+        #expect(throttledPreflight.status == 429)
+        #expect(throttledPreflight.contentType == "application/json")
+        #expect(throttledPreflight.json?["error"] as? String == "too many requests")
+        #expect(throttledPreflight.json?["code"] as? String == "rate_limited")
+    }
+
+    @Test
+    func portCollisionNotifiesOnStartFailureClearsListenerAndLogsFixedTokens() async throws {
+        let holder = ExtensionBridgeServer(port: 0) { texts in
+            ExtensionBridgeTranslation(translations: texts.map { $0 })
+        }
+        holder.start()
+        defer { holder.stop() }
+        let busyPort = try await #require(waitForBridgePort(holder))
+
+        let logger = LockedBridgeLogger()
+        let failureMessage = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let colliding = ExtensionBridgeServer(
+            port: busyPort,
+            logger: logger,
+            onStartFailure: { reason in
+                failureMessage.withLock { $0 = reason }
+            }
+        ) { texts in
+            ExtensionBridgeTranslation(translations: texts.map { $0 })
+        }
+        colliding.start()
+        defer { colliding.stop() }
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+            if failureMessage.withLock({ $0 != nil }) && !colliding.isListening {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!colliding.isListening)
+        let message = try #require(failureMessage.withLock { $0 })
+        #expect(message.contains(String(busyPort)))
+        let failedLogs = logger.snapshot().filter { $0.0 == "bridge_failed" }
+        #expect(!failedLogs.isEmpty)
+        #expect(failedLogs.allSatisfy { $0.1["status"] == "address_in_use" })
+    }
+
+    @Test
+    func translateFailureLogsFixedTokenWithoutRawErrorString() async throws {
+        struct SecretLeakError: Error, CustomStringConvertible {
+            var description: String { "Bearer secret-raw-error-payload" }
+        }
+        let logger = LockedBridgeLogger()
+        let server = ExtensionBridgeServer(port: 0, logger: logger) { _ in
+            throw SecretLeakError()
+        }
+        server.start()
+        defer { server.stop() }
+        let port = try await #require(waitForBridgePort(server))
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/translate")!)
+        req.httpMethod = "POST"
+        req.setValue(ExtensionBridgeServer.allowedOrigin, forHTTPHeaderField: "Origin")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["texts": ["hello"]])
+        let (data, res) = try await session.data(for: req)
+        #expect((res as? HTTPURLResponse)?.statusCode == 500)
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["error"] as? String == "translation failed")
+        #expect(json["code"] as? String == "translation_failed")
+
+        let failureLogs = logger.snapshot().filter { $0.0 == "bridge_translate_failed" }
+        #expect(failureLogs.first?.1["reason"] == "translation_failed")
+        #expect(!failureLogs.contains { ($0.1["reason"] ?? "").contains("secret-raw-error-payload") })
+    }
+
+    @MainActor
+    @Test
+    func configurationPersistenceInvokesOnWriteErrorImmediatelyOnDrainFailure() async {
+        let store = FailingSaveStore()
+        let persistence = ConfigurationPersistence(store: store)
+        var capturedError: ConfigStoreError?
+        persistence.onWriteError = { error in
+            capturedError = error as? ConfigStoreError
+        }
+        persistence.enqueue(AppConfiguration(autoTranslateEnabled: true))
+        do {
+            try await persistence.flush()
+            Issue.record("expected flush to throw writeFailure")
+        } catch let error as ConfigStoreError {
+            #expect(error == .writeFailure)
+        } catch {
+            Issue.record("unexpected error type")
+        }
+        #expect(capturedError == .writeFailure)
+    }
+
+    private func waitForBridgePort(_ server: ExtensionBridgeServer) async -> UInt16? {
+        for _ in 0..<200 {
+            if let port = server.boundPort { return port }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return nil
+    }
+
+    private struct RawHTTPResponse {
+        let status: Int
+        let contentType: String?
+        let connectionHeader: String?
+        let body: Data
+        var json: [String: Any]? {
+            try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        }
+    }
+
+    private func sendRawHTTP(port: UInt16, raw: Data) -> RawHTTPResponse? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var noSig: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+        let written = raw.withUnsafeBytes { buf -> Int in
+            guard let base = buf.baseAddress else { return -1 }
+            return Darwin.send(fd, base, buf.count, 0)
+        }
+        guard written == raw.count else { return nil }
+        var received = Data()
+        var chunk = [UInt8](repeating: 0, count: 4_096)
+        while true {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n > 0 {
+                received.append(contentsOf: chunk.prefix(n))
+            } else {
+                break
+            }
+        }
+        return parseRawHTTPResponse(received)
+    }
+
+    private func sendTwoKeepAliveRequests(port: UInt16, request: Data) -> (String?, String?)? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var noSig: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        func readOneResponse(buffer: inout Data) -> RawHTTPResponse? {
+            let delimiter = Data("\r\n\r\n".utf8)
+            var chunk = [UInt8](repeating: 0, count: 4_096)
+            while true {
+                if let range = buffer.range(of: delimiter),
+                   let headText = String(data: buffer[..<range.lowerBound], encoding: .utf8) {
+                    let lines = headText.components(separatedBy: "\r\n")
+                    var contentLength = 0
+                    for line in lines.dropFirst() {
+                        if let sep = line.firstIndex(of: ":"),
+                           line[..<sep].trimmingCharacters(in: .whitespaces).lowercased() == "content-length",
+                           let parsed = Int(line[line.index(after: sep)...].trimmingCharacters(in: .whitespaces)) {
+                            contentLength = parsed
+                        }
+                    }
+                    let totalEnd = range.upperBound + contentLength
+                    if buffer.count >= totalEnd {
+                        let responseData = buffer.subdata(in: 0..<totalEnd)
+                        buffer = buffer.count > totalEnd ? Data(buffer[totalEnd...]) : Data()
+                        return parseRawHTTPResponse(responseData)
+                    }
+                }
+                let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+                if n > 0 {
+                    buffer.append(contentsOf: chunk.prefix(n))
+                } else {
+                    return nil
+                }
+            }
+        }
+
+        var readBuffer = Data()
+        let sent1 = request.withUnsafeBytes { buf -> Int in
+            guard let base = buf.baseAddress else { return -1 }
+            return Darwin.send(fd, base, buf.count, 0)
+        }
+        guard sent1 == request.count, let first = readOneResponse(buffer: &readBuffer) else { return nil }
+        let sent2 = request.withUnsafeBytes { buf -> Int in
+            guard let base = buf.baseAddress else { return -1 }
+            return Darwin.send(fd, base, buf.count, 0)
+        }
+        guard sent2 == request.count, let second = readOneResponse(buffer: &readBuffer) else { return nil }
+        return (first.connectionHeader?.lowercased(), second.connectionHeader?.lowercased())
+    }
+
+    private func parseRawHTTPResponse(_ data: Data) -> RawHTTPResponse? {
+        let delimiter = Data("\r\n\r\n".utf8)
+        guard let range = data.range(of: delimiter),
+              let head = String(data: data[..<range.lowerBound], encoding: .utf8) else {
+            return nil
+        }
+        let lines = head.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else { return nil }
+        let parts = statusLine.split(separator: " ")
+        guard parts.count >= 2, let status = Int(parts[1]) else { return nil }
+        var contentType: String?
+        var connectionHeader: String?
+        for line in lines.dropFirst() {
+            guard let sep = line.firstIndex(of: ":") else { continue }
+            let key = line[..<sep].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: sep)...].trimmingCharacters(in: .whitespaces)
+            if key == "content-type" { contentType = val }
+            if key == "connection" { connectionHeader = val }
+        }
+        return RawHTTPResponse(
+            status: status,
+            contentType: contentType,
+            connectionHeader: connectionHeader,
+            body: Data(data[range.upperBound...])
+        )
+    }
+}
+
+private final class LockedBridgeLogger: AppRuntimeLogger, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: [(String, [String: String])]())
+    func event(_ code: String, fields: [String: String]) {
+        lock.withLock { $0.append((code, fields)) }
+    }
+    func snapshot() -> [(String, [String: String])] {
+        lock.withLock { $0 }
+    }
+}
+
+private actor FailingSaveStore: ConfigurationStoring {
+    func load() async throws -> AppConfiguration { AppConfiguration() }
+    func save(_ configuration: AppConfiguration) async throws {
+        throw ConfigStoreError.writeFailure
     }
 }

@@ -19,7 +19,7 @@ Design intent: quiet Apple-system craft — crisp hierarchy, scannable controls,
   - Primary CTA (Save API Key, Test Connection when unvalidated, Banner "去配置/去授权", Copy / Open Settings on selection popovers): `.borderedProminent` or `GTColor.accent` fill with `GTColor.selectedSegmentText`.
   - Secondary Actions (Cancel, Replace, Apply, Refresh, Choose Apps, Clear Cache, Logs, Record): `.bordered` or `GTColor.cardSurface` with `GTColor.hairline`.
   - Destructive Actions (Delete Key, Quit App): explicit `role: .destructive` with `GTColor.destructive`.
-- **Click-Through Translation Patches (`OverlayView`):** Solid `GTColor.overlaySolidFallback` (`GTPanelBackground`) — never translucent material — so original window text underneath never bleeds through.
+- **Click-Through Translation Patches (`OverlayPanelController` / `OverlayPanel`):** Rendered via pooled `CALayer` + `CATextLayer` patches using solid `GTColor.overlaySolidFallback` (`GTPanelBackground`) — never translucent material — so original window text underneath never bleeds through.
 
 ### Chrome Extension Surface (`extension/`)
 - Aligns with the desktop palette via CSS custom properties (`--bg`, `--surface`, `--border`, `--text-primary`, `--text-secondary`, `--accent`, `--ok`, `--warn`, `--bad`) with `color-scheme: light dark` and `@media (prefers-color-scheme: dark)`.

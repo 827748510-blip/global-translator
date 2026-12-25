@@ -66,6 +66,37 @@ struct ScreenshotImageIOTests {
         #expect(throws: ScreenshotImageIO.SaveError.unsafePath) {
             _ = try ScreenshotImageIO.save(image, to: symlinkDir, filename: "escaped.png")
         }
+
+        // Nested directory underneath a symlink ancestor must be rejected before creation.
+        let nestedUnderSymlink = symlinkDir.appendingPathComponent("nested", isDirectory: true)
+        #expect(throws: ScreenshotImageIO.SaveError.unsafePath) {
+            _ = try ScreenshotImageIO.save(image, to: nestedUnderSymlink, filename: "escaped.png")
+        }
+
+        // World-writable existing directory must be rejected.
+        let worldWritable = root.appendingPathComponent("world-writable", isDirectory: true)
+        try FileManager.default.createDirectory(at: worldWritable, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o777)],
+            ofItemAtPath: worldWritable.path
+        )
+        #expect(throws: ScreenshotImageIO.SaveError.unsafePath) {
+            _ = try ScreenshotImageIO.save(image, to: worldWritable, filename: "shot.png")
+        }
+
+        // Existing directory owned by another user (e.g. /private/tmp owned by root) must be rejected.
+        #expect(throws: ScreenshotImageIO.SaveError.unsafePath) {
+            _ = try ScreenshotImageIO.save(image, to: URL(fileURLWithPath: "/private/tmp", isDirectory: true), filename: "shot.png")
+        }
+
+        // Dangling symlink at destination filename must be rejected.
+        let danglingTarget = outside.appendingPathComponent("never-created.png")
+        let symlinkFile = saveDir.appendingPathComponent("linked.png")
+        try FileManager.default.createSymbolicLink(at: symlinkFile, withDestinationURL: danglingTarget)
+        #expect(throws: ScreenshotImageIO.SaveError.unsafePath) {
+            _ = try ScreenshotImageIO.save(image, to: saveDir, filename: "linked.png")
+        }
+        #expect(!FileManager.default.fileExists(atPath: danglingTarget.path))
     }
 }
 

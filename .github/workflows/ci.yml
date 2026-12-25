@@ -9,12 +9,15 @@ on:
 permissions:
   contents: read
 
+# Action version policy: keep major release tags aligned across jobs (v4) and
+# update via Dependabot; pin full 40-char commit SHAs in hardened release forks.
 jobs:
   extension-and-docs:
-    name: Extension Tests & Doc Links
+    name: Extension Tests, Scripts & Doc Links
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -26,6 +29,21 @@ jobs:
 
       - name: Validate shell scripts syntax
         run: bash -n scripts/package-app.sh scripts/make-release.sh scripts/clean.sh
+
+      - name: Validate packaging property lists
+        run: |
+          python3 - <<'PY'
+          import plistlib, sys
+          paths = [
+              "packaging/Info.plist",
+              "packaging/com.maodashu.global-translator.daemon.plist",
+              "packaging/GlobalTranslator.entitlements",
+          ]
+          for path in paths:
+              with open(path, "rb") as fh:
+                  plistlib.load(fh)
+          print(f"Verified {len(paths)} packaging plist files.")
+          PY
 
       - name: Validate relative Markdown links
         run: |
@@ -54,3 +72,46 @@ jobs:
               sys.exit(1)
           print(f"Verified {len(docs)} Markdown files with 0 broken links.")
           PY
+
+  macos-swift:
+    name: macOS Swift Tests & Strict Release Build
+    # Package.swift targets swift-tools-version: 6.4 and macOS 27+.
+    # Uses macos-latest by default; set repository variable MACOS_SWIFT_RUNNER
+    # to target a macOS 27 / Swift 6.4 hosted or self-hosted runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ${{ vars.MACOS_SWIFT_RUNNER || 'macos-latest' }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint macOS plists and entitlements
+        run: |
+          plutil -lint packaging/Info.plist
+          plutil -lint packaging/com.maodashu.global-translator.daemon.plist
+          plutil -lint packaging/GlobalTranslator.entitlements
+
+      - name: Check macOS & Swift toolchain compatibility
+        id: toolchain
+        run: |
+          macos_major=$(sw_vers -productVersion | awk -F. '{print $1}')
+          swift_version=$(swift --version | head -n 1)
+          echo "Runner macOS major: ${macos_major}"
+          echo "Runner Swift: ${swift_version}"
+          if [[ "${macos_major}" -ge 27 ]]; then
+            echo "compatible=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "compatible=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Runner macOS ${macos_major} is older than macOS 27 required by Package.swift (swift-tools-version: 6.4). Configure vars.MACOS_SWIFT_RUNNER with a macOS 27 / Swift 6.4 runner to execute full Swift tests and release strict-concurrency build."
+          fi
+
+      - name: Run Swift unit tests (warnings-as-errors)
+        if: steps.toolchain.outputs.compatible == 'true'
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Build Release with complete strict concurrency
+        if: steps.toolchain.outputs.compatible == 'true'
+        run: swift build -c release -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors

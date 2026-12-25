@@ -74,7 +74,7 @@ struct GlobalTranslatorCLI {
             writeStdout(try encodeJSON(try manager.showSettings()))
         case let .logs(follow):
             if follow {
-                try followLogs(paths: paths)
+                try await followLogs(paths: paths)
             } else {
                 let lines = try manager.logs(limit: 200)
                 if !lines.isEmpty {
@@ -88,27 +88,14 @@ struct GlobalTranslatorCLI {
         }
     }
 
-    private static func followLogs(paths: RuntimePaths) throws {
-        let url = paths.logURL
-        var offset: UInt64 = 0
-        while true {
-            var information = stat()
-            guard Darwin.lstat(url.path, &information) == 0,
-                  (information.st_mode & S_IFMT) == S_IFREG,
-                  let data = FileManager.default.contents(atPath: url.path) else {
-                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
-                continue
+    private static func followLogs(paths: RuntimePaths) async throws {
+        let follower = RuntimeLogFollower(url: paths.logURL)
+        defer { follower.close() }
+        while !Task.isCancelled {
+            if let chunk = try follower.readNextChunk(), !chunk.isEmpty {
+                writeStdout(chunk)
             }
-            if UInt64(data.count) < offset {
-                offset = 0
-            }
-            if UInt64(data.count) > offset {
-                let start = Int(offset)
-                let chunk = data.subdata(in: start..<data.count)
-                writeStdout(RuntimeRedactor.redact(String(decoding: chunk, as: UTF8.self)))
-                offset = UInt64(data.count)
-            }
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+            try await Task.sleep(for: .milliseconds(250))
         }
     }
 

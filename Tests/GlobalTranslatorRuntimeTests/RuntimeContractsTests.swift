@@ -527,6 +527,133 @@ struct RuntimeContractsTests {
         #expect(lines.count == 5)
         #expect(lines.last?.contains("\"idx\":\"249\"") == true)
     }
+
+    @Test
+    func controlServerRejectsMismatchedPeerUIDAndEnforces0700ParentDirectory() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/gt-peeruid-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtimeDir = root.appendingPathComponent("runtime", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: runtimeDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o755)]
+        )
+        let socketURL = runtimeDir.appendingPathComponent("control.sock")
+        let handlerCalls = LockedCounter()
+        let foreignUID = Darwin.geteuid() &+ 1
+        let server = UnixControlServer(
+            socketURL: socketURL,
+            peerUIDResolver: { _ in foreignUID }
+        ) { _ in
+            handlerCalls.increment()
+            return ControlResponse(running: true, state: .running, pid: 99)
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let parentAttrs = try FileManager.default.attributesOfItem(atPath: runtimeDir.path)
+        #expect((parentAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+        let socketAttrs = try FileManager.default.attributesOfItem(atPath: socketURL.path)
+        #expect((socketAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
+        let client = UnixControlClient(socketURL: socketURL)
+        #expect(throws: RuntimeError.self) {
+            _ = try client.request(.status)
+        }
+        #expect(handlerCalls.value == 0)
+    }
+
+    @Test
+    func controlServerRejectsDanglingSymlinkAtSocketPath() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/gt-socklink-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = RuntimePaths(root: root)
+        try paths.prepareDirectories()
+        let missingTarget = root.appendingPathComponent("does-not-exist")
+        try FileManager.default.createSymbolicLink(at: paths.socketURL, withDestinationURL: missingTarget)
+
+        let server = UnixControlServer(socketURL: paths.socketURL) { _ in
+            ControlResponse(running: true, state: .running, pid: 1)
+        }
+        #expect(throws: RuntimeError.socketInUse) {
+            try server.start()
+        }
+    }
+
+    @Test
+    func prepareDirectoriesRejectsDanglingSymlinksOnSupportRuntimeLogsAndFiles() throws {
+        let missing = URL(fileURLWithPath: "/private/tmp/gt-missing-\(UUID().uuidString)")
+
+        // Dangling symlink at applicationSupportDirectory
+        let base1 = URL(fileURLWithPath: "/private/tmp/gt-dangling-app-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base1) }
+        try FileManager.default.createDirectory(at: base1, withIntermediateDirectories: true)
+        let appLink = base1.appendingPathComponent("app", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: appLink, withDestinationURL: missing)
+        let appPaths = RuntimePaths(root: appLink)
+        #expect(throws: RuntimeError.invalidPath) {
+            try appPaths.prepareDirectories()
+        }
+
+        // Dangling symlink at runtimeDirectory
+        let base2 = URL(fileURLWithPath: "/private/tmp/gt-dangling-rt-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base2) }
+        try FileManager.default.createDirectory(at: base2, withIntermediateDirectories: true)
+        let rtPaths = RuntimePaths(root: base2)
+        try FileManager.default.createSymbolicLink(at: rtPaths.runtimeDirectory, withDestinationURL: missing)
+        #expect(throws: RuntimeError.invalidPath) {
+            try rtPaths.prepareDirectories()
+        }
+
+        // Dangling symlink at logURL
+        let base3 = URL(fileURLWithPath: "/private/tmp/gt-dangling-log-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base3) }
+        let logPaths = RuntimePaths(root: base3)
+        try FileManager.default.createDirectory(at: logPaths.logsDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: logPaths.logURL, withDestinationURL: missing)
+        #expect(throws: RuntimeError.invalidPath) {
+            try logPaths.prepareDirectories()
+        }
+    }
+
+    @Test
+    func logFollowerReadsIncrementallyAcrossTruncationAndRotation() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/gt-follow-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let logURL = root.appendingPathComponent("runtime.log")
+        let follower = RuntimeLogFollower(url: logURL)
+        defer { follower.close() }
+
+        #expect(try follower.readNextChunk() == nil)
+
+        try Data("line-1 Bearer secret-token-1\n".utf8).write(to: logURL)
+        let first = try #require(try follower.readNextChunk())
+        #expect(first.contains("line-1"))
+        #expect(!first.contains("secret-token-1"))
+        #expect(first.contains("[REDACTED]"))
+        #expect(try follower.readNextChunk() == nil)
+
+        // Append incrementally
+        let appendHandle = try FileHandle(forWritingTo: logURL)
+        try appendHandle.seekToEnd()
+        try appendHandle.write(contentsOf: Data("line-2\n".utf8))
+        try appendHandle.close()
+        let second = try #require(try follower.readNextChunk())
+        #expect(second == "line-2\n")
+
+        // Truncate to smaller size -> resets offset and reads new content
+        try Data("short\n".utf8).write(to: logURL)
+        let truncated = try #require(try follower.readNextChunk())
+        #expect(truncated == "short\n")
+
+        // Rotate (rename old inode, create new file with new inode)
+        let rotatedURL = root.appendingPathComponent("runtime.log.1")
+        try FileManager.default.moveItem(at: logURL, to: rotatedURL)
+        try Data("after-rotation\n".utf8).write(to: logURL)
+        let rotatedChunk = try #require(try follower.readNextChunk())
+        #expect(rotatedChunk == "after-rotation\n")
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

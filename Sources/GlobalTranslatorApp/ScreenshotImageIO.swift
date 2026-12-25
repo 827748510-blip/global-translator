@@ -51,24 +51,34 @@ public enum ScreenshotImageIO {
     }
 
     public static func ensureDirectory(at directory: URL) throws {
+        try ensureNoSymlinkComponents(in: directory)
         var existingDirStat = Darwin.stat()
         let dirExisted = Darwin.lstat(directory.path, &existingDirStat) == 0
         if dirExisted {
-            guard (existingDirStat.st_mode & S_IFMT) == S_IFDIR else {
+            guard (existingDirStat.st_mode & S_IFMT) == S_IFDIR,
+                  existingDirStat.st_uid == Darwin.geteuid(),
+                  (existingDirStat.st_mode & S_IWOTH) == 0 else {
                 throw SaveError.unsafePath
             }
         } else {
+            guard Darwin.errno == ENOENT else {
+                throw SaveError.unsafePath
+            }
             try FileManager.default.createDirectory(
                 at: directory,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: NSNumber(value: 0o700)]
             )
+            try ensureNoSymlinkComponents(in: directory)
             var createdStat = Darwin.stat()
             guard Darwin.lstat(directory.path, &createdStat) == 0,
-                  (createdStat.st_mode & S_IFMT) == S_IFDIR else {
+                  (createdStat.st_mode & S_IFMT) == S_IFDIR,
+                  createdStat.st_uid == Darwin.geteuid() else {
                 throw SaveError.unsafePath
             }
-            _ = Darwin.chmod(directory.path, 0o700)
+            guard Darwin.chmod(directory.path, 0o700) == 0 else {
+                throw SaveError.writeFailed
+            }
         }
     }
 
@@ -135,6 +145,9 @@ public enum ScreenshotImageIO {
                 }
             }
         }
+        guard Darwin.fsync(fd) == 0 else {
+            throw SaveError.writeFailed
+        }
         try ensureNoSymlink(at: url.path)
         guard Darwin.rename(tmpPath, url.path) == 0 else {
             throw SaveError.writeFailed
@@ -154,12 +167,44 @@ public enum ScreenshotImageIO {
         }
     }
 
+    private static func ensureNoSymlinkComponents(in directory: URL) throws {
+        let components = directory.standardizedFileURL.pathComponents
+        var current = ""
+        for component in components {
+            if component == "/" {
+                current = "/"
+                continue
+            }
+            current = current == "/" ? "/" + component : current + "/" + component
+            var st = Darwin.stat()
+            if Darwin.lstat(current, &st) != 0 {
+                if Darwin.errno == ENOENT {
+                    return
+                }
+                throw SaveError.unsafePath
+            }
+            let type = st.st_mode & S_IFMT
+            if type == S_IFLNK {
+                // macOS ships root-owned top-level symlinks (/var -> private/var, /tmp -> private/tmp, /etc -> private/etc).
+                let isSystemRootSymlink = st.st_uid == 0
+                    && (current == "/var" || current == "/tmp" || current == "/etc")
+                if !isSystemRootSymlink {
+                    throw SaveError.unsafePath
+                }
+            } else if type != S_IFDIR {
+                throw SaveError.unsafePath
+            }
+        }
+    }
+
     private static func ensureNoSymlink(at path: String) throws {
         var st = Darwin.stat()
         if Darwin.lstat(path, &st) == 0 {
-            guard (st.st_mode & S_IFMT) != S_IFLNK else {
+            guard (st.st_mode & S_IFMT) == S_IFREG else {
                 throw SaveError.unsafePath
             }
+        } else if Darwin.errno != ENOENT {
+            throw SaveError.unsafePath
         }
     }
 

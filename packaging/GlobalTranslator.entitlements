@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened Runtime entitlements template for Global Translator.
+
+  Automatically applied by scripts/package-app.sh when signing with a real
+  Developer ID or development certificate (CODESIGN_IDENTITY != "-").
+  Local ad-hoc ("-") builds remain runnable without restricted entitlements.
+
+  Hardened Runtime restrictions intentionally stay strict:
+    - No JIT / unsigned executable memory
+    - No dyld environment variables
+    - No disable-library-validation
+
+  Data Protection Keychain note:
+    If distributing with an embedded provisioning profile matching your Team ID,
+    add a keychain-access-groups array containing:
+      <string>$(AppIdentifierPrefix)com.maodashu.global-translator</string>
+    so MacOSKeychainStore uses the Data Protection Keychain without falling back
+    to the file-based login keychain. Do not add restricted entitlements unless
+    an embedded provisioning profile authorizes them, or AMFI will reject launch.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+</dict>
+</plist>

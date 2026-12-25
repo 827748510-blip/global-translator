@@ -63,20 +63,28 @@ public final class RuntimeManager: @unchecked Sendable {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
         process.arguments = [executableURL.path, "run", "--daemon-child"]
-        process.standardInput = FileHandle(forReadingAtPath: "/dev/null")
-        let logHandle = try FileHandle(forWritingTo: paths.logURL)
-        try logHandle.seekToEnd()
-        process.standardOutput = logHandle
-        process.standardError = logHandle
+        // Structured, redacted, and rotated application logging is owned exclusively
+        // by RuntimeLogger. Detach stdio to /dev/null so daemon stdout/stderr never
+        // bypass redaction/rotation or keep writing to an unlinked orphan inode after
+        // runtime.log rotates.
+        guard let devNullInput = FileHandle(forReadingAtPath: "/dev/null"),
+              let devNullOutput = FileHandle(forWritingAtPath: "/dev/null") else {
+            throw RuntimeError.ioFailure
+        }
+        defer {
+            try? devNullInput.close()
+            try? devNullOutput.close()
+        }
+        process.standardInput = devNullInput
+        process.standardOutput = devNullOutput
+        process.standardError = devNullOutput
         process.environment = ChildEnvironment.minimal(
             from: ProcessInfo.processInfo.environment,
             validatedOverrideRoot: paths.usesOverrideRoot ? paths.rootDirectory : nil
         )
         do {
             try process.run()
-            try logHandle.close()
         } catch {
-            try? logHandle.close()
             throw RuntimeError.processLaunchFailure
         }
 

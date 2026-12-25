@@ -4,6 +4,7 @@ import GlobalTranslatorCore
 @MainActor
 public final class ConfigurationPersistence {
     public let store: any ConfigurationStoring
+    public var onWriteError: (@MainActor (Error) -> Void)?
 
     private struct Pending {
         let revision: UInt64
@@ -52,6 +53,7 @@ public final class ConfigurationPersistence {
                 try await store.save(item.configuration)
             } catch {
                 lastError = error
+                onWriteError?(error)
             }
         }
         writer = nil
