@@ -80,7 +80,7 @@ extension ApplicationControllerTests {
         controller.session?.start()
         monitor.emit(readinessWindow())
         try await waitForCapture { capture.didCapture }
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(25))
 
         #expect(capture.didCapture)
         #expect(scheduler.value?.submitCount == 0)
@@ -105,7 +105,7 @@ extension ApplicationControllerTests {
         try await waitForCapture { scheduler.value?.submitCount == 1 }
         let cancellations = scheduler.value?.cancelCount
         events.emit(.captureBlocked(reason: .protected(.secureInput), windowRevision: 0))
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(25))
         #expect(scheduler.value?.cancelCount == cancellations)
         #expect(monitor.visualUpdatesEnabled)
 

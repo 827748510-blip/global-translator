@@ -227,8 +227,9 @@ public struct SelectionTranslatePopoverView: View {
                         )
                     }
                     if content.showsOptimizeAction {
+                        let optimizeTitle = content.status == .optimized ? "换一版" : "优化提示词"
                         SelectionPopoverActionButton(
-                            title: "优化提示词",
+                            title: optimizeTitle,
                             systemImage: nil,
                             isPrimary: false,
                             isDisabled: content.status == .optimizing,
@@ -299,10 +300,9 @@ public struct SelectionTranslatePopoverView: View {
                         .accessibilityHint("打开设置完成权限或后端配置")
                     }
                 }
-                .frame(
-                    width: GTSelectionMetrics.width - GTSelectionMetrics.horizontalPadding * 2,
-                    height: GTSelectionMetrics.actionRowHeight
-                )
+                .frame(width: GTSelectionMetrics.width - GTSelectionMetrics.horizontalPadding * 2)
+                .frame(minHeight: GTSelectionMetrics.actionRowHeight)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -349,6 +349,7 @@ private struct SelectionPopoverActionButton: View {
     let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isHovered = false
     @State private var isPressed = false
 
@@ -365,11 +366,12 @@ private struct SelectionPopoverActionButton: View {
             .lineLimit(1)
             .minimumScaleFactor(0.75)
             .foregroundStyle(foregroundColor)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.vertical, GTSpacing.xxSmall)
+            .frame(maxWidth: .infinity, minHeight: GTSelectionMetrics.actionRowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, minHeight: GTSelectionMetrics.actionRowHeight)
         .background(backgroundColor)
         .clipShape(RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous))
         .overlay(
@@ -398,7 +400,8 @@ private struct SelectionPopoverActionButton: View {
         if isPrimary {
             return isHovered && !isDisabled ? GTColor.accent.opacity(0.88) : GTColor.accent
         }
-        return isHovered && !isDisabled ? GTColor.hoverFill : GTColor.cardSurface
+        let resting = reduceTransparency ? GTColor.sectionFill : GTColor.cardSurface
+        return isHovered && !isDisabled ? GTColor.hoverFill : resting
     }
 }
 

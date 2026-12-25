@@ -40,6 +40,7 @@ extension ApplicationController {
         viewModel.permissionSnapshot = components.permissionController.snapshot
         guard viewModel.canEnableAutomaticTranslation else {
             automaticEnablePending = false
+            viewModel.isVerifyingAutomaticTranslation = false
             viewModel.isAutomaticTranslationEnabled = false
             session?.setBridgeActive(false)
             viewModel.healthMessage = viewModel.automaticEnableBlockedReason
@@ -47,6 +48,7 @@ extension ApplicationController {
             return
         }
         viewModel.isAutomaticTranslationEnabled = false
+        viewModel.isVerifyingAutomaticTranslation = true
         configuration.autoTranslateEnabled = false
         let expectedBackend = configuration.backend
         automaticEnableTask = Task { @MainActor [weak self] in
@@ -69,6 +71,7 @@ extension ApplicationController {
             guard health.status == .healthy else {
                 self.automaticEnablePending = false
                 self.automaticEnableTask = nil
+                self.viewModel.isVerifyingAutomaticTranslation = false
                 self.viewModel.isAutomaticTranslationEnabled = false
                 if health.status == .unavailable {
                     // Transient failure (cold local model, sleeping backend):
@@ -91,6 +94,7 @@ extension ApplicationController {
             guard self.viewModel.canEnableAutomaticTranslation else {
                 self.automaticEnablePending = false
                 self.automaticEnableTask = nil
+                self.viewModel.isVerifyingAutomaticTranslation = false
                 self.viewModel.isAutomaticTranslationEnabled = false
                 self.configuration.autoTranslateEnabled = false
                 self.session?.setBridgeActive(false)
@@ -98,6 +102,7 @@ extension ApplicationController {
                 self.applyStatus(.off)
                 return
             }
+            self.viewModel.isVerifyingAutomaticTranslation = false
             self.viewModel.isAutomaticTranslationEnabled = true
             self.automaticEnablePending = false
             self.automaticEnableTask = nil
@@ -126,10 +131,13 @@ extension ApplicationController {
         viewModel.promptOptimizeMode = mode
         guard configuration.promptOptimizeMode != mode else {
             selectionTranslate?.setOptimizeMode(mode)
+            screenshotTranslate?.setOptimizeMode(mode)
             return
         }
         configuration.promptOptimizeMode = mode
+        bridgeCacheRevision &+= 1
         selectionTranslate?.setOptimizeMode(mode)
+        screenshotTranslate?.setOptimizeMode(mode)
         queueSave()
     }
 
@@ -228,8 +236,8 @@ extension ApplicationController {
         viewModel.screenshotHotkeyConflictMessage = nil
         screenshotTranslate?.setHotkeySuspended(true)
         hotkeyRecordingMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleScreenshotHotkeyRecording(event)
-            return nil
+            guard let self else { return event }
+            return self.handleScreenshotHotkeyRecording(event) ? nil : event
         }
     }
 
@@ -245,23 +253,34 @@ extension ApplicationController {
         }
     }
 
-    func handleScreenshotHotkeyRecording(_ event: NSEvent) {
+    @discardableResult
+    func handleScreenshotHotkeyRecording(_ event: NSEvent) -> Bool {
+        guard viewModel.isRecordingScreenshotHotkey,
+              viewModel.selectedTab == .translation,
+              statusItem?.isDropdownVisible == true else {
+            cancelScreenshotHotkeyRecording()
+            return false
+        }
         if event.keyCode == KeyboardShortcutSpec.KeyCode.escape {
             cancelScreenshotHotkeyRecording()
-            return
+            return true
         }
         let spec = KeyboardShortcutSpec(keyCode: event.keyCode, modifierFlags: event.modifierFlags)
         guard spec.isValid else {
             viewModel.screenshotHotkeyConflictMessage = KeyboardShortcutSupport.invalidCopy
-            return
+            return true
         }
         cancelScreenshotHotkeyRecording()
         setScreenshotTranslateHotkey(spec)
+        return true
     }
 
     public func selectBackend(_ kind: BackendKind) {
         guard configuration.backend != kind else { return }
+        cancelScreenshotHotkeyRecording()
         backendHealthToken &+= 1
+        backendRequestGeneration &+= 1
+        bridgeCacheRevision &+= 1
         let previousSession = session
         disableAutomaticTranslation()
         configuration.backend = kind
@@ -303,12 +322,16 @@ extension ApplicationController {
         guard configuration.backend == .deepSeekCloud else {
             throw ApplicationActionError.backendNotSelected
         }
+        let generation = backendRequestGeneration
         let validator = InMemoryCredentialStore(value: value)
         let health = await components.backendFactory.healthCheck(
             kind: .deepSeekCloud,
             configuration: configuration,
             credentials: validator
         )
+        guard started, backendRequestGeneration == generation, configuration.backend == .deepSeekCloud else {
+            throw ApplicationActionError.backendNotSelected
+        }
         guard health.status == .healthy
             || (health.status == .modelUnavailable && !health.availableModels.isEmpty) else {
             throw ApplicationActionError.backendUnhealthy(health.status)
@@ -318,6 +341,9 @@ extension ApplicationController {
             try credentialStore.save(apiKey: value)
         }.value
         persistDeepSeekAPIKeyConfigured(true)
+        guard started, backendRequestGeneration == generation, configuration.backend == .deepSeekCloud else {
+            return
+        }
         viewModel.isReplacingKey = false
         viewModel.keyDraft = ""
         let supportedModels = health.availableModels.filter(AppConfiguration.isSupportedDeepSeekModel)
@@ -352,15 +378,21 @@ extension ApplicationController {
     }
 
     public func deleteAPIKey() async throws {
+        let generation = backendRequestGeneration
+        let expectedBackend = configuration.backend
         let credentialStore = components.credentialStore
         try await Task.detached(priority: .userInitiated) {
             try credentialStore.delete()
         }.value
         persistDeepSeekAPIKeyConfigured(false)
+        guard started, backendRequestGeneration == generation, configuration.backend == expectedBackend else {
+            return
+        }
         viewModel.isReplacingKey = false
         viewModel.keyDraft = ""
         viewModel.backendReady = false
         viewModel.availableModels = []
+        viewModel.isVerifyingAutomaticTranslation = false
         viewModel.isAutomaticTranslationEnabled = false
         configuration.autoTranslateEnabled = false
         session?.setBridgeActive(false)
@@ -371,11 +403,26 @@ extension ApplicationController {
     }
 
     public func testConnection() async throws -> BackendHealth {
+        backendRefreshTask?.cancel()
+        backendRefreshTask = nil
+        backendRetryTask?.cancel()
+        backendRetryTask = nil
+        let generation = backendRequestGeneration
+        let expectedBackend = configuration.backend
+        let expectedLocalURL = configuration.localBaseURL
+        let expectedLocalModel = configuration.localModel
         let health = await components.backendFactory.healthCheck(
-            kind: configuration.backend,
+            kind: expectedBackend,
             configuration: configuration,
             credentials: components.credentialStore
         )
+        guard started,
+              backendRequestGeneration == generation,
+              configuration.backend == expectedBackend,
+              (expectedBackend != .local
+                || (configuration.localBaseURL == expectedLocalURL && configuration.localModel == expectedLocalModel)) else {
+            return health
+        }
         applyHealth(health)
         rewireDeepSeekSessionIfAdoptedModelDiffers(from: health)
         return health
@@ -394,20 +441,65 @@ extension ApplicationController {
     }
 
     public func setLocalConfiguration(baseURL: String, model: String) {
-        guard let url = URL(string: baseURL) else {
+        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedURL) else {
             viewModel.healthMessage = ApplicationActionError.localEndpointInvalid.uiSafeDescription
             return
         }
+        let validatedURL: URL
         do {
-            configuration.localBaseURL = try EndpointValidator.validateLocalBaseURL(url)
+            validatedURL = try EndpointValidator.validateLocalBaseURL(url)
         } catch {
             viewModel.healthMessage = ApplicationActionError.localEndpointInvalid.uiSafeDescription
             return
         }
-        configuration.localModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previousURL = configuration.localBaseURL
+        let previousModel = configuration.localModel
+        let urlChanged = validatedURL != previousURL
+        let modelChanged = trimmedModel != previousModel
+        let modelInValidatedCatalog = !urlChanged
+            && configuration.backend == .local
+            && viewModel.backendReady
+            && !trimmedModel.isEmpty
+            && viewModel.availableModels.contains(trimmedModel)
+
+        configuration.localBaseURL = validatedURL
+        configuration.localModel = trimmedModel
+        viewModel.localBaseURL = validatedURL.absoluteString
+        viewModel.localModel = trimmedModel
+        viewModel.syncAppliedLocalConfiguration(
+            baseURL: validatedURL.absoluteString,
+            model: trimmedModel
+        )
+
+        if urlChanged || modelChanged {
+            bridgeCacheRevision &+= 1
+        }
+
+        if modelInValidatedCatalog {
+            guard modelChanged else { return }
+            let wasRunning = session?.isRunning == true
+            let wasBridgeActive = session?.isBridgeActive == true
+            if let backend = try? components.backendFactory.makeBackend(
+                kind: .local,
+                configuration: configuration,
+                credentials: components.credentialStore
+            ) {
+                applySessionBackends(overlay: backend, configuration: configuration)
+                if wasBridgeActive {
+                    session?.setBridgeActive(true)
+                }
+                if wasRunning || (wasBridgeActive && viewModel.isAutomaticTranslationEnabled) {
+                    startWindowSessionIfPermitted()
+                }
+            }
+            queueSave()
+            return
+        }
+
         backendHealthToken &+= 1
-        viewModel.localBaseURL = configuration.localBaseURL.absoluteString
-        viewModel.localModel = configuration.localModel
+        backendRequestGeneration &+= 1
         viewModel.backendReady = false
         let previousSession = session
         disableAutomaticTranslation()
@@ -428,6 +520,7 @@ extension ApplicationController {
         }
         guard modelChanged else { return }
         backendHealthToken &+= 1
+        bridgeCacheRevision &+= 1
         let previousSession = session
         Task { await previousSession?.clearCache() }
         rebuildSession()
@@ -444,7 +537,11 @@ extension ApplicationController {
         let previous = viewModel.permissionSnapshot
         let snapshot = components.permissionController.snapshot
         viewModel.permissionSnapshot = snapshot
-        if snapshot.sessionLocked || snapshot.secureInputEnabled {
+        let isProtected = snapshot.sessionLocked
+            || snapshot.secureInputEnabled
+            || components.permissionController.isFocusedElementSecureTextField
+        if isProtected {
+            overlay?.hideAll()
             screenshotTranslate?.handleProtectionState()
             selectionTranslate?.handleProtectionState()
             videoASR?.handleProtectionState()
@@ -540,11 +637,46 @@ extension ApplicationController {
     }
 
     public func addCurrentAppTranslation() {
-        guard let application = NSWorkspace.shared.frontmostApplication,
-              let bundleID = application.bundleIdentifier,
-              application.processIdentifier != getpid(),
-              bundleID != Bundle.main.bundleIdentifier else { return }
-        addApplications([TranslatedApplication(bundleIdentifier: bundleID, displayName: application.localizedName ?? bundleID)])
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let candidate: TranslatedApplication?
+        if let frontmost,
+           let bundleID = frontmost.bundleIdentifier,
+           frontmost.processIdentifier != getpid(),
+           bundleID != Bundle.main.bundleIdentifier,
+           bundleID != "com.maodashu.global-translator",
+           Self.isSafeBundleIdentifier(bundleID) {
+            recordExternalActiveApplication(frontmost)
+            let name = frontmost.localizedName ?? resolvedDisplayName(for: bundleID)
+            candidate = TranslatedApplication(bundleIdentifier: bundleID, displayName: name)
+        } else if let fallbackBundleID = lastExternalActiveBundleID,
+                  Self.isSafeBundleIdentifier(fallbackBundleID),
+                  fallbackBundleID != Bundle.main.bundleIdentifier,
+                  fallbackBundleID != "com.maodashu.global-translator" {
+            let name = lastExternalActiveAppName ?? resolvedDisplayName(for: fallbackBundleID)
+            candidate = TranslatedApplication(bundleIdentifier: fallbackBundleID, displayName: name)
+        } else {
+            candidate = nil
+        }
+        addCurrentAppCandidate(candidate)
+    }
+
+    func addCurrentAppCandidate(_ candidate: TranslatedApplication?) {
+        guard started else { return }
+        guard let candidate else {
+            viewModel.showActionFeedback("未检测到可添加的前台应用，请先切换到目标应用或点击“选择应用…”")
+            return
+        }
+        if configuration.translatedBundleIDs.contains(candidate.bundleIdentifier) {
+            viewModel.showActionFeedback("「\(candidate.displayName)」已在翻译列表中")
+            return
+        }
+        let beforeCount = configuration.translatedBundleIDs.count
+        addApplications([candidate])
+        if configuration.translatedBundleIDs.count > beforeCount {
+            viewModel.showActionFeedback("已添加「\(candidate.displayName)」")
+        } else {
+            viewModel.showActionFeedback("无法添加当前应用，请使用“选择应用…”手动选择")
+        }
     }
 
     public func chooseTranslatedApplications() {
@@ -620,6 +752,7 @@ extension ApplicationController {
         backendRefreshTask = nil
         rebuildSession()
         configuration.autoTranslateEnabled = shouldResume
+        viewModel.isVerifyingAutomaticTranslation = false
         viewModel.isAutomaticTranslationEnabled = false
         if viewModel.backendReady, let backend = try? components.backendFactory.makeBackend(
             kind: configuration.backend, configuration: configuration, credentials: components.credentialStore
@@ -633,11 +766,38 @@ extension ApplicationController {
     }
 
     public func clearCache() async throws {
+        bridgeCacheRevision &+= 1
         await session?.clearCache()
     }
 
+    public func setModalDialogPresented(_ presented: Bool) {
+        if presented {
+            statusItem?.beginModalPicker()
+        } else {
+            statusItem?.endModalPicker(restoreFocus: true)
+        }
+    }
+
     public func openLogs() {
-        NSWorkspace.shared.activateFileViewerSelecting([paths.logURL])
+        let fm = FileManager.default
+        if fm.fileExists(atPath: paths.logURL.path) {
+            revealLogFilesInFinder([paths.logURL])
+            return
+        }
+        if fm.fileExists(atPath: paths.logsDirectory.path) {
+            if !openLogDirectoryInFinder(paths.logsDirectory) {
+                viewModel.showActionFeedback("无法打开日志目录，请检查文件权限")
+            }
+            return
+        }
+        do {
+            try fm.createDirectory(at: paths.logsDirectory, withIntermediateDirectories: true)
+            if !openLogDirectoryInFinder(paths.logsDirectory) {
+                viewModel.showActionFeedback("无法打开日志目录，请检查文件权限")
+            }
+        } catch {
+            viewModel.showActionFeedback("日志文件尚未生成，且无法打开日志目录")
+        }
     }
 
     public func openGitHubRepository() {
@@ -653,6 +813,9 @@ extension ApplicationController {
     }
 
     public func quit() {
+        guard !isQuitting else { return }
+        isQuitting = true
+        viewModel.isQuitting = true
         components.logger.event("application_quit_requested", fields: [:])
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -666,6 +829,7 @@ extension ApplicationController {
         automaticEnableTask?.cancel()
         automaticEnableTask = nil
         automaticEnablePending = false
+        viewModel.isVerifyingAutomaticTranslation = false
         viewModel.isAutomaticTranslationEnabled = false
         configuration.autoTranslateEnabled = false
         session?.setBridgeActive(false)

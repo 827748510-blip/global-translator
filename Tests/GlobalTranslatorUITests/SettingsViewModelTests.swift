@@ -40,12 +40,17 @@ private final class SpyActions: SettingsActions {
     var openGitHubRepositoryCallCount = 0
     var dismissGitHubStarPromptCallCount = 0
     var quitCallCount = 0
+    var modalDialogTransitions: [Bool] = []
 
     var saveKeyError: Error?
     var deleteKeyError: Error?
     var testConnectionError: Error?
     var clearCacheError: Error?
     var health = BackendHealth(status: .healthy, message: "连接正常", availableModels: ["deepseek-flash"])
+    var onBeforeSaveKey: (() async -> Void)?
+    var onBeforeDeleteKey: (() async -> Void)?
+    var onBeforeTestConnection: (() async -> Void)?
+    var onBeforeClearCache: (() async -> Void)?
 
     func setAutomaticTranslation(_ enabled: Bool) {
         automaticValues.append(enabled)
@@ -104,16 +109,19 @@ private final class SpyActions: SettingsActions {
     }
 
     func saveAPIKey(_ draft: String) async throws {
+        await onBeforeSaveKey?()
         if let saveKeyError { throw saveKeyError }
         savedKeyDrafts.append(draft)
     }
 
     func deleteAPIKey() async throws {
+        await onBeforeDeleteKey?()
         if let deleteKeyError { throw deleteKeyError }
         deleteKeyCallCount += 1
     }
 
     func testConnection() async throws -> BackendHealth {
+        await onBeforeTestConnection?()
         if let testConnectionError { throw testConnectionError }
         testConnectionCallCount += 1
         return health
@@ -149,6 +157,7 @@ private final class SpyActions: SettingsActions {
     }
 
     func clearCache() async throws {
+        await onBeforeClearCache?()
         if let clearCacheError { throw clearCacheError }
         clearCacheCallCount += 1
     }
@@ -167,6 +176,10 @@ private final class SpyActions: SettingsActions {
 
     func quit() {
         quitCallCount += 1
+    }
+
+    func setModalDialogPresented(_ presented: Bool) {
+        modalDialogTransitions.append(presented)
     }
 }
 
@@ -264,7 +277,15 @@ struct SettingsViewModelTests {
         viewModel.backendReady = true
         #expect(viewModel.canEnableAutomaticTranslation)
         viewModel.setAutomaticTranslation(true)
-        #expect(viewModel.isAutomaticTranslationEnabled)
+        // Enters verifying state without optimistically flashing enabled to true.
+        #expect(viewModel.isVerifyingAutomaticTranslation)
+        #expect(!viewModel.isAutomaticTranslationEnabled)
+        // Duplicate enable during verification is ignored.
+        viewModel.setAutomaticTranslation(true)
+        #expect(actions.automaticValues == [true])
+        // Integration layer confirms verification succeeded.
+        viewModel.isVerifyingAutomaticTranslation = false
+        viewModel.isAutomaticTranslationEnabled = true
         // OFF must remain possible even when the gate no longer passes.
         viewModel.backendReady = false
         viewModel.permissionSnapshot = PermissionSnapshot(
@@ -276,6 +297,7 @@ struct SettingsViewModelTests {
         #expect(!viewModel.canEnableAutomaticTranslation)
         viewModel.setAutomaticTranslation(false)
         #expect(!viewModel.isAutomaticTranslationEnabled)
+        #expect(!viewModel.isVerifyingAutomaticTranslation)
         #expect(actions.automaticValues == [true, false])
     }
 
@@ -390,9 +412,12 @@ struct SettingsViewModelTests {
         // the extension bridge does not need AX or Screen Recording.
         #expect(viewModel.canEnableAutomaticTranslation)
         viewModel.setAutomaticTranslation(true)
-        #expect(viewModel.isAutomaticTranslationEnabled)
+        #expect(viewModel.isVerifyingAutomaticTranslation)
+        #expect(!viewModel.isAutomaticTranslationEnabled)
         #expect(actions.automaticValues == [true])
+        // Turning OFF during verification cancels the pending enable.
         viewModel.setAutomaticTranslation(false)
+        #expect(!viewModel.isVerifyingAutomaticTranslation)
         #expect(!viewModel.isAutomaticTranslationEnabled)
         // Backend not ready: still refused, even with capture permission.
         viewModel.permissionSnapshot = PermissionSnapshot(
@@ -873,5 +898,135 @@ struct SettingsViewModelTests {
         #expect(actions.openGitHubRepositoryCallCount == 1)
         #expect(actions.dismissGitHubStarPromptCallCount == 0)
         #expect(viewModel.showsGitHubStarBanner)
+    }
+
+    @Test
+    func switchingTabOrBackendCancelsScreenshotHotkeyRecording() {
+        let (viewModel, actions) = makeViewModel()
+        viewModel.beginRecordingScreenshotHotkey()
+        #expect(viewModel.isRecordingScreenshotHotkey)
+
+        viewModel.selectedTab = .backend
+        #expect(!viewModel.isRecordingScreenshotHotkey)
+        #expect(actions.cancelHotkeyRecordingCount == 1)
+
+        viewModel.selectedTab = .translation
+        viewModel.beginRecordingScreenshotHotkey()
+        #expect(viewModel.isRecordingScreenshotHotkey)
+
+        viewModel.selectBackend(.local)
+        #expect(!viewModel.isRecordingScreenshotHotkey)
+        #expect(actions.cancelHotkeyRecordingCount == 2)
+    }
+
+    @Test
+    func invalidLocalURLRejectsCommitAndTestConnectionWithoutSuccessFeedback() async {
+        let (viewModel, actions) = makeViewModel(backend: .local)
+        viewModel.localBaseURL = "https://example.com/v1"
+        viewModel.localModel = "qwen3:8b"
+
+        viewModel.commitLocalConfiguration()
+        #expect(actions.localConfigurations.isEmpty)
+        #expect(viewModel.actionFeedbackMessage == nil)
+        #expect(viewModel.healthMessage == "请使用本机回环服务地址")
+        #expect(viewModel.connectionTest == .failed("请使用本机回环服务地址"))
+
+        await viewModel.testConnection()
+        #expect(actions.testConnectionCallCount == 0)
+        #expect(!viewModel.backendReady)
+        #expect(viewModel.connectionTest == .failed("请使用本机回环服务地址"))
+    }
+
+    @Test
+    func editingLocalURLThenTestingConnectionCommitsDraftBeforeHealthCheck() async {
+        let (viewModel, actions) = makeViewModel(backend: .local)
+        viewModel.syncAppliedLocalConfiguration(baseURL: "http://127.0.0.1:11434/v1", model: "qwen3:8b")
+        viewModel.localBaseURL = "http://127.0.0.1:11435/v1"
+        viewModel.localModel = "qwen3:8b"
+        actions.health = BackendHealth(status: .healthy, message: "本地已就绪", availableModels: ["qwen3:8b"])
+
+        await viewModel.testConnection()
+
+        #expect(actions.localConfigurations.count == 1)
+        #expect(actions.localConfigurations.first?.baseURL == "http://127.0.0.1:11435/v1")
+        #expect(actions.testConnectionCallCount == 1)
+        #expect(viewModel.backendReady)
+    }
+
+    @Test
+    func staleAsyncBackendOperationsAreDiscardedAfterBackendSwitch() async {
+        let (viewModel, actions) = makeViewModel(keyConfigured: true, backend: .deepSeekCloud)
+        actions.health = BackendHealth(status: .healthy, message: "cloud ok", availableModels: ["deepseek-flash"])
+        actions.onBeforeTestConnection = {
+            viewModel.selectBackend(.local)
+        }
+
+        await viewModel.testConnection()
+
+        #expect(viewModel.selectedBackend == .local)
+        #expect(!viewModel.backendReady)
+        #expect(viewModel.availableModels.isEmpty)
+        #expect(viewModel.connectionTest == .idle)
+
+        actions.onBeforeTestConnection = nil
+        viewModel.selectBackend(.deepSeekCloud)
+        viewModel.keyDraft = "sk-race"
+        actions.onBeforeSaveKey = {
+            viewModel.selectBackend(.local)
+        }
+        await viewModel.saveKey()
+        #expect(viewModel.selectedBackend == .local)
+        #expect(!viewModel.backendReady)
+        #expect(viewModel.keyOperation == .idle)
+
+        actions.onBeforeSaveKey = nil
+        viewModel.selectBackend(.deepSeekCloud)
+        viewModel.keyConfigured = true
+        actions.onBeforeDeleteKey = {
+            viewModel.selectBackend(.local)
+            viewModel.backendReady = true
+        }
+        viewModel.requestDeleteKey()
+        await viewModel.confirmDeleteKey()
+        #expect(viewModel.selectedBackend == .local)
+        #expect(viewModel.backendReady)
+        #expect(viewModel.keyOperation == .idle)
+    }
+
+    @Test
+    func confirmationDialogsProtectFocusAndPreventReentry() async {
+        let (viewModel, actions) = makeViewModel(keyConfigured: true)
+        viewModel.requestDeleteKey()
+        viewModel.cancelDeleteKey()
+        #expect(actions.modalDialogTransitions == [true, false])
+
+        // Re-entrant delete while in progress is ignored.
+        viewModel.keyOperation = .inProgress
+        await viewModel.confirmDeleteKey()
+        #expect(actions.deleteKeyCallCount == 0)
+        viewModel.keyOperation = .idle
+
+        // Clear cache sets loading flag and prevents overlapping confirmations.
+        var reentrantAttempted = false
+        actions.onBeforeClearCache = {
+            #expect(viewModel.isClearingCache)
+            reentrantAttempted = true
+            await viewModel.confirmClearCache()
+        }
+        viewModel.requestClearCache()
+        await viewModel.confirmClearCache()
+        #expect(reentrantAttempted)
+        #expect(!viewModel.isClearingCache)
+        #expect(actions.clearCacheCallCount == 1)
+        #expect(actions.modalDialogTransitions == [true, false, true, false])
+    }
+
+    @Test
+    func quitForwardsAtMostOnce() {
+        let (viewModel, actions) = makeViewModel()
+        viewModel.quit()
+        viewModel.quit()
+        #expect(viewModel.isQuitting)
+        #expect(actions.quitCallCount == 1)
     }
 }

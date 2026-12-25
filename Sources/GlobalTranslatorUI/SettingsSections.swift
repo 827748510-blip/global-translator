@@ -32,30 +32,43 @@ struct SettingsHeaderSection: View {
                 }
             }
             Spacer(minLength: GTSpacing.xSmall)
-            Toggle(
-                "自动翻译",
-                isOn: Binding(
-                    get: { viewModel.isAutomaticTranslationEnabled },
-                    set: { viewModel.setAutomaticTranslation($0) }
+            HStack(spacing: GTSpacing.xxSmall) {
+                if viewModel.isVerifyingAutomaticTranslation {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("正在验证翻译后端")
+                }
+                Toggle(
+                    "自动翻译",
+                    isOn: Binding(
+                        get: { viewModel.isAutomaticTranslationEnabled },
+                        set: { viewModel.setAutomaticTranslation($0) }
+                    )
                 )
-            )
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .font(GTType.body)
-            // Disabled only for OFF→ON when the gate fails; turning OFF is
-            // always possible.
-            .disabled(!viewModel.isAutomaticTranslationEnabled && !viewModel.canEnableAutomaticTranslation)
-            .accessibilityHint(
-                viewModel.isAutomaticTranslationEnabled
-                    ? "关闭自动翻译"
-                    : (viewModel.automaticEnableBlockedReason ?? "开启后自动翻译活动窗口文本")
-            )
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(GTType.body)
+                // Disabled during verification (prevent duplicate enable) or when
+                // OFF→ON gate fails; turning OFF while active is always possible.
+                .disabled(
+                    viewModel.isVerifyingAutomaticTranslation
+                        || (!viewModel.isAutomaticTranslationEnabled && !viewModel.canEnableAutomaticTranslation)
+                )
+                .accessibilityHint(
+                    viewModel.isVerifyingAutomaticTranslation
+                        ? "正在验证翻译后端，请稍候"
+                        : (viewModel.isAutomaticTranslationEnabled
+                            ? "关闭自动翻译"
+                            : (viewModel.automaticEnableBlockedReason ?? "开启后自动翻译活动窗口文本"))
+                )
+            }
         }
         .accessibilityElement(children: .contain)
     }
 }
 
 struct SettingsSetupBanner: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var viewModel: SettingsViewModel
 
     private var needsBackendSetup: Bool {
@@ -88,7 +101,7 @@ struct SettingsSetupBanner: View {
             }
             .padding(.horizontal, GTSpacing.small)
             .padding(.vertical, GTSpacing.xSmall)
-            .background(GTColor.cardSurface)
+            .background(reduceTransparency ? GTColor.sectionFill : GTColor.cardSurface)
             .clipShape(shape)
             .overlay(
                 shape.strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
@@ -791,10 +804,19 @@ struct MaintenanceSection: View {
                 Button {
                     viewModel.requestClearCache()
                 } label: {
-                    Text("清除缓存")
-                        .frame(maxWidth: .infinity)
+                    Group {
+                        if viewModel.isClearingCache {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("清除缓存")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(GTSecondaryPillButtonStyle())
+                .disabled(viewModel.isClearingCache)
+                .accessibilityLabel(viewModel.isClearingCache ? "正在清除缓存" : "清除缓存")
                 .accessibilityHint("删除本地翻译缓存，需确认")
             } secondary: {
                 Button {
@@ -890,9 +912,9 @@ struct SettingsGitHubStarBanner: View {
                     viewModel.dismissGitHubStarPrompt()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(GTType.caption.weight(.semibold))
                         .foregroundStyle(GTColor.secondaryText)
-                        .frame(width: 22, height: 22)
+                        .frame(minWidth: 28, minHeight: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -991,6 +1013,7 @@ struct SettingsFooterSection: View {
                 viewModel.quit()
             }
             .buttonStyle(GTDestructivePillButtonStyle())
+            .disabled(viewModel.isQuitting)
             .keyboardShortcut("q", modifiers: .command)
             .accessibilityLabel("退出 Global Translator")
             .accessibilityHint("停止翻译并退出程序")

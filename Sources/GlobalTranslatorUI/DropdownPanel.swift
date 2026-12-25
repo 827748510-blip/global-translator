@@ -130,6 +130,8 @@ public final class DropdownPanel: NSPanel {
     public var onOutsideClick: (() -> Void)?
     public var onEscape: (() -> Void)?
     public var shouldHandleEscape: (() -> Bool)?
+    public var onDidOrderOut: (() -> Void)?
+    public private(set) var isDismissing = false
     nonisolated(unsafe) private var eventMonitors: [Any] = []
     private var presentationGeneration: UInt64 = 0
 
@@ -176,8 +178,11 @@ public final class DropdownPanel: NSPanel {
 
     /// Presents the panel anchored under `anchorTopLeft` without animating
     /// window height; uses a crisp ease-out opacity fade (respecting Reduce Motion).
+    /// Calling `present` while a dismissal fade is in progress immediately cancels
+    /// the dismissal and restores visibility.
     public func present(anchorTopLeft: CGPoint, size: CGSize) {
         presentationGeneration &+= 1
+        isDismissing = false
         let finalFrame = NSRect(
             x: anchorTopLeft.x,
             y: anchorTopLeft.y - size.height,
@@ -198,32 +203,74 @@ public final class DropdownPanel: NSPanel {
         }
     }
 
-    /// Updates panel height dynamically while keeping the top edge anchored.
-    public func updateHeight(_ height: CGFloat) {
-        guard isVisible, abs(frame.height - height) > 1 else { return }
-        let topY = frame.maxY
-        let updated = NSRect(
-            x: frame.minX,
-            y: topY - height,
-            width: frame.width,
-            height: height
+    /// Updates panel height dynamically while keeping the top edge anchored and
+    /// clamping the bottom edge above the Dock / screen margin.
+    public func updateHeight(_ height: CGFloat, visibleFrame overrideVisibleFrame: CGRect? = nil) {
+        guard isVisible, !isDismissing else { return }
+        let resolvedVisibleFrame = overrideVisibleFrame ?? screen?.visibleFrame
+        let updated = Self.clampedHeightFrame(
+            currentFrame: frame,
+            desiredHeight: height,
+            visibleFrame: resolvedVisibleFrame
         )
+        guard abs(frame.height - updated.height) > 1 || abs(frame.minY - updated.minY) > 1 else { return }
         setFrame(updated, display: true)
+    }
+
+    static func clampedHeightFrame(
+        currentFrame: CGRect,
+        desiredHeight: CGFloat,
+        visibleFrame: CGRect?
+    ) -> CGRect {
+        let topY = currentFrame.maxY
+        guard let visibleFrame, visibleFrame.height > 0 else {
+            return CGRect(
+                x: currentFrame.minX,
+                y: topY - desiredHeight,
+                width: currentFrame.width,
+                height: desiredHeight
+            )
+        }
+        let margin = DropdownLayout.screenMargin
+        let minAllowedY = visibleFrame.minY + margin
+        if topY - desiredHeight >= minAllowedY {
+            return CGRect(
+                x: currentFrame.minX,
+                y: topY - desiredHeight,
+                width: currentFrame.width,
+                height: desiredHeight
+            )
+        }
+        let maxAllowedHeight = max(1, visibleFrame.height - margin * 2)
+        let clampedHeight = min(desiredHeight, maxAllowedHeight)
+        let finalBottomY = max(minAllowedY, topY - clampedHeight)
+        return CGRect(
+            x: currentFrame.minX,
+            y: finalBottomY,
+            width: currentFrame.width,
+            height: clampedHeight
+        )
     }
 
     /// Dismisses with an interruptible ease-out fade, then orders the panel out
     /// only if no newer `present` superseded this dismissal.
     public func dismiss(animated: Bool) {
-        guard isVisible else { return }
+        guard isVisible else {
+            isDismissing = false
+            return
+        }
         presentationGeneration &+= 1
         let token = presentationGeneration
         stopOutsideClickMonitoring()
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !animated || reduceMotion {
+            isDismissing = false
             orderOut(nil)
             alphaValue = 1
+            onDidOrderOut?()
             return
         }
+        isDismissing = true
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.12
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
@@ -232,8 +279,10 @@ public final class DropdownPanel: NSPanel {
         }, completionHandler: { [weak self] in
             Task { @MainActor in
                 guard let self, self.presentationGeneration == token else { return }
+                self.isDismissing = false
                 self.orderOut(nil)
                 self.alphaValue = 1
+                self.onDidOrderOut?()
             }
         })
     }

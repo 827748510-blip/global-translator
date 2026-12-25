@@ -42,6 +42,7 @@ private final class StatusItemTestActions: SettingsActions {
     func quit() {}
 }
 
+@Suite(.serialized)
 struct StatusItemTests {
     @Test @MainActor
     func stoppingControllerIsIdempotentAndReleasesStatusItem() {
@@ -415,5 +416,55 @@ struct StatusItemTests {
         #expect(!controller.hasAllocatedDropdownPanelForTesting)
 
         controller.stop()
+    }
+
+    @Test @MainActor
+    func dropdownPanelUpdateHeightClampsBottomEdgeAboveDockMargin() {
+        let visible = CGRect(x: 0, y: 70, width: 1440, height: 805)
+        let current = CGRect(x: 1000, y: 300, width: 360, height: 300) // topY = 600
+        let clamped = DropdownPanel.clampedHeightFrame(
+            currentFrame: current,
+            desiredHeight: 650,
+            visibleFrame: visible
+        )
+        #expect(clamped.minY >= visible.minY + DropdownLayout.screenMargin)
+        #expect(clamped.height == 650)
+
+        let oversized = DropdownPanel.clampedHeightFrame(
+            currentFrame: current,
+            desiredHeight: 1200,
+            visibleFrame: visible
+        )
+        #expect(oversized.minY >= visible.minY + DropdownLayout.screenMargin)
+        #expect(oversized.height <= visible.height - DropdownLayout.screenMargin * 2)
+
+        let panel = DropdownPanel(content: NSViewController())
+        panel.present(anchorTopLeft: CGPoint(x: 100, y: 400), size: CGSize(width: 360, height: 240))
+        panel.updateHeight(500, visibleFrame: visible)
+        #expect(panel.frame.minY >= visible.minY + DropdownLayout.screenMargin)
+        panel.dismiss(animated: false)
+        panel.orderOut(nil)
+    }
+
+    @Test @MainActor
+    func dropdownPanelOrderOutCallbackFiresOnDismissAndReopenCancelsDismissal() {
+        let panel = DropdownPanel(content: NSViewController())
+        var orderOutCount = 0
+        panel.onDidOrderOut = { orderOutCount += 1 }
+
+        panel.present(anchorTopLeft: CGPoint(x: 100, y: 800), size: CGSize(width: 360, height: 240))
+        #expect(!panel.isDismissing)
+        panel.dismiss(animated: false)
+        #expect(!panel.isDismissing)
+        #expect(orderOutCount == 1)
+
+        // Present -> animated dismiss -> immediate reopen interrupts dismissal.
+        panel.present(anchorTopLeft: CGPoint(x: 100, y: 800), size: CGSize(width: 360, height: 240))
+        panel.dismiss(animated: true)
+        panel.present(anchorTopLeft: CGPoint(x: 100, y: 800), size: CGSize(width: 360, height: 240))
+        #expect(!panel.isDismissing)
+        #expect(panel.isVisible)
+        panel.dismiss(animated: false)
+        panel.orderOut(nil)
     }
 }

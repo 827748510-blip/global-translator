@@ -210,6 +210,15 @@ public final class OverlayPanelController {
         }
     }
 
+    private final class AppearanceObservingOverlayView: NSView {
+        var onAppearanceChange: ((NSAppearance) -> Void)?
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            onAppearanceChange?(effectiveAppearance)
+        }
+    }
+
     private final class PatchLayer {
         let container = CALayer()
         let textLayer = CATextLayer()
@@ -230,6 +239,11 @@ public final class OverlayPanelController {
             container.addSublayer(textLayer)
         }
 
+        func updateColors(backgroundColor: CGColor, foregroundColor: CGColor) {
+            container.backgroundColor = backgroundColor
+            textLayer.foregroundColor = foregroundColor
+        }
+
         func configure(
             frame: CGRect,
             text: String,
@@ -238,8 +252,7 @@ public final class OverlayPanelController {
             foregroundColor: CGColor,
             scale: CGFloat
         ) {
-            container.backgroundColor = backgroundColor
-            textLayer.foregroundColor = foregroundColor
+            updateColors(backgroundColor: backgroundColor, foregroundColor: foregroundColor)
             if lastScale != scale {
                 container.contentsScale = scale
                 textLayer.contentsScale = scale
@@ -360,11 +373,7 @@ public final class OverlayPanelController {
             if panel.level != .screenSaver {
                 panel.level = .screenSaver
             }
-            if !panel.isVisible {
-                panel.orderFrontRegardless()
-            } else {
-                panel.orderFrontRegardless()
-            }
+            panel.orderFrontRegardless()
         } else {
             hoveredID = nil
             if let hoverPanel, hoverPanel.isVisible {
@@ -379,9 +388,12 @@ public final class OverlayPanelController {
         }
         let panel = OverlayPanel(contentRect: frame)
         panel.level = .screenSaver
-        let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
+        let view = AppearanceObservingOverlayView(frame: CGRect(origin: .zero, size: frame.size))
         view.autoresizingMask = [.width, .height]
         view.wantsLayer = true
+        view.onAppearanceChange = { [weak self] appearance in
+            self?.refreshHoverColors(for: appearance)
+        }
         panel.contentView = view
         hoverPanel = panel
         return panel
@@ -395,12 +407,57 @@ public final class OverlayPanelController {
             return existing
         }
         let panel = OverlayPanel(contentRect: visibleFrame)
-        let view = NSView(frame: CGRect(origin: .zero, size: visibleFrame.size))
+        let view = AppearanceObservingOverlayView(frame: CGRect(origin: .zero, size: visibleFrame.size))
         view.autoresizingMask = [.width, .height]
         view.wantsLayer = true
+        view.onAppearanceChange = { [weak self] appearance in
+            self?.refreshPatchColors(for: key, appearance: appearance)
+        }
         panel.contentView = view
         containerPanels[key] = panel
         return panel
+    }
+
+    private func refreshPatchColors(for screenKey: ScreenKey, appearance: NSAppearance) {
+        let bgColor = Self.resolvedBackgroundColor(for: appearance)
+        let fgColor = Self.resolvedForegroundColor(for: appearance)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for record in patches.values where record.screenKey == screenKey {
+            record.layer.updateColors(backgroundColor: bgColor, foregroundColor: fgColor)
+        }
+        CATransaction.commit()
+    }
+
+    private func refreshHoverColors(for appearance: NSAppearance) {
+        guard let hoverLayer else { return }
+        let bgColor = Self.resolvedBackgroundColor(for: appearance)
+        let fgColor = Self.resolvedForegroundColor(for: appearance)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hoverLayer.updateColors(backgroundColor: bgColor, foregroundColor: fgColor)
+        CATransaction.commit()
+    }
+
+    /// Test seam: switches container and hover panel appearances and notifies
+    /// their content views to verify live dark/light recoloring.
+    func applyAppearanceForTesting(_ appearance: NSAppearance) {
+        for panel in containerPanels.values {
+            panel.appearance = appearance
+            panel.contentView?.appearance = appearance
+            panel.contentView?.viewDidChangeEffectiveAppearance()
+        }
+        if let hoverPanel {
+            hoverPanel.appearance = appearance
+            hoverPanel.contentView?.appearance = appearance
+            hoverPanel.contentView?.viewDidChangeEffectiveAppearance()
+        }
+    }
+
+    /// Test seam: returns the rendered CGColors for a patch layer.
+    func patchColorsForTesting(for id: UUID) -> (background: CGColor?, foreground: CGColor?)? {
+        guard let record = patches[id] else { return nil }
+        return (record.layer.container.backgroundColor, record.layer.textLayer.foregroundColor)
     }
 
     private func borrowPatchLayer() -> PatchLayer {

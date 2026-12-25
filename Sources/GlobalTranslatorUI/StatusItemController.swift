@@ -48,7 +48,6 @@ public final class StatusItemController: NSObject {
     private var dropdownShownAt: Date?
     private var currentMaxHeight: CGFloat = GTPopoverMetrics.defaultMaxHeight
     private var modalPickerDepth = 0
-    private var dropdownCleanupGeneration: UInt64 = 0
     private var lastAppliedStatus: MenuBarStatus?
     private var statusImages: [MenuBarStatus: NSImage] = [:]
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -61,8 +60,11 @@ public final class StatusItemController: NSObject {
 
     var statusItemAutosaveName: String? { statusItem.autosaveName }
     var requestsStatusItemVisibility: Bool { statusItem.isVisible }
-    var isDropdownShown: Bool { _dropdownPanel?.isVisible == true }
-    public var isDropdownVisible: Bool { _dropdownPanel?.isVisible == true }
+    var isDropdownShown: Bool {
+        guard let panel = _dropdownPanel else { return false }
+        return panel.isVisible && !panel.isDismissing
+    }
+    public var isDropdownVisible: Bool { isDropdownShown }
     var hasAllocatedDropdownPanelForTesting: Bool { _dropdownPanel != nil }
     var dropdownIsFullscreenCapable: Bool {
         dropdownPanel.collectionBehavior.contains(.fullScreenAuxiliary)
@@ -130,6 +132,7 @@ public final class StatusItemController: NSObject {
             panel.onOutsideClick = nil
             panel.onEscape = nil
             panel.shouldHandleEscape = nil
+            panel.onDidOrderOut = nil
             panel.dismiss(animated: false)
         }
         dropdownContent.rootView = AnyView(EmptyView())
@@ -168,7 +171,7 @@ public final class StatusItemController: NSObject {
 
     public func endModalPicker(restoreFocus: Bool) {
         modalPickerDepth = max(0, modalPickerDepth - 1)
-        if restoreFocus, modalPickerDepth == 0, _dropdownPanel?.isVisible == true {
+        if restoreFocus, modalPickerDepth == 0, isDropdownShown {
             _dropdownPanel?.makeKeyAndOrderFront(nil)
         }
     }
@@ -191,15 +194,15 @@ public final class StatusItemController: NSObject {
 
     private func showDropdown() {
         guard !isStopped, !isDropdownShown, let button = statusItem.button else { return }
-        dropdownCleanupGeneration &+= 1
         let buttonWindow = button.window
         let screen = buttonWindow?.screen ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let screenFrame = screen?.frame ?? visibleFrame
         let maxHeight = min(780, max(240, visibleFrame.height - 60))
         currentMaxHeight = maxHeight
+        viewModel.popoverMaxHeight = maxHeight
 
-        let root = makeDropdownRoot(maxHeight: maxHeight)
+        let root = makeDropdownRoot()
         dropdownContent.rootView = AnyView(root)
         dropdownContent.view.layoutSubtreeIfNeeded()
         let fitting = dropdownContent.view.fittingSize
@@ -221,40 +224,24 @@ public final class StatusItemController: NSObject {
         viewModel.cancelRecordingScreenshotHotkey()
         buttonAccessibilityExpanded(false)
         _dropdownPanel?.dismiss(animated: animated)
-        scheduleContentUnloadAfterDismiss(animated: animated)
     }
 
-    private func scheduleContentUnloadAfterDismiss(animated: Bool) {
-        dropdownCleanupGeneration &+= 1
-        let token = dropdownCleanupGeneration
-        if !animated {
-            if !isDropdownShown {
-                dropdownContent.rootView = AnyView(EmptyView())
-            }
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, !self.isStopped,
-                      self.dropdownCleanupGeneration == token,
-                      !self.isDropdownShown else { return }
-                self.dropdownContent.rootView = AnyView(EmptyView())
-            }
-        }
+    private func currentVisibleFrame() -> CGRect {
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main
+        return screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
     private func buttonAccessibilityExpanded(_ expanded: Bool) {
         statusItem.button?.setAccessibilityExpanded(expanded)
     }
 
-    private func makeDropdownRoot(maxHeight: CGFloat) -> some View {
+    private func makeDropdownRoot() -> some View {
         SettingsPopoverView(
             viewModel: viewModel,
-            maxHeight: maxHeight,
             onPreferredHeightChange: { [weak self] preferredHeight in
-                guard let self, let panel = self._dropdownPanel, panel.isVisible else { return }
+                guard let self, let panel = self._dropdownPanel, panel.isVisible, !panel.isDismissing else { return }
                 let clamped = max(240, min(preferredHeight, self.currentMaxHeight))
-                panel.updateHeight(clamped)
+                panel.updateHeight(clamped, visibleFrame: self.currentVisibleFrame())
             }
         )
         .frame(width: GTPopoverMetrics.width)
@@ -277,6 +264,10 @@ public final class StatusItemController: NSObject {
         panel.onEscape = { [weak self] in
             self?.dismissForOutsideInteraction()
         }
+        panel.onDidOrderOut = { [weak self] in
+            guard let self, !self.isStopped, !self.isDropdownShown else { return }
+            self.dropdownContent.rootView = AnyView(EmptyView())
+        }
         // A non-activating panel resigns key whenever the app deactivates,
         // which is normal and must not close it: on a cold launch the
         // previously frontmost app often takes focus back a moment later. Only
@@ -284,7 +275,7 @@ public final class StatusItemController: NSObject {
         panel.onResignKey = { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 guard let self, self.modalPickerDepth == 0, let panel = self._dropdownPanel else { return }
-                guard panel.isVisible, !panel.isKeyWindow else { return }
+                guard panel.isVisible, !panel.isDismissing, !panel.isKeyWindow else { return }
                 guard NSApplication.shared.isActive else { return }
                 self.dismissForOutsideInteraction()
             }
@@ -305,11 +296,13 @@ public final class StatusItemController: NSObject {
     }
 
     private func repositionDropdownIfVisible() {
-        guard !isStopped, let panel = _dropdownPanel, panel.isVisible, let button = statusItem.button else { return }
+        guard !isStopped, let panel = _dropdownPanel, panel.isVisible, !panel.isDismissing, let button = statusItem.button else { return }
         let buttonWindow = button.window
         let screen = buttonWindow?.screen ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        currentMaxHeight = min(780, max(240, visibleFrame.height - 60))
+        let maxHeight = min(780, max(240, visibleFrame.height - 60))
+        currentMaxHeight = maxHeight
+        viewModel.popoverMaxHeight = maxHeight
         let clampedHeight = max(240, min(panel.frame.height, currentMaxHeight))
         let size = NSSize(width: GTPopoverMetrics.width, height: clampedHeight)
         let buttonFrame = buttonWindow.map { $0.convertToScreen(button.frame) }
@@ -354,7 +347,7 @@ public final class StatusItemController: NSObject {
     }
 
     private func handleWorkspaceApplicationActivation(isOwnApplication: Bool) {
-        guard !isOwnApplication, _dropdownPanel?.isVisible == true, modalPickerDepth == 0 else { return }
+        guard !isOwnApplication, isDropdownShown, modalPickerDepth == 0 else { return }
         if launchExemption.consumeIfBounce(shownAt: dropdownShownAt, now: Date()) {
             return
         }
@@ -367,12 +360,12 @@ public final class StatusItemController: NSObject {
     }
 
     private func handleWorkspaceSpaceChange() {
-        guard _dropdownPanel?.isVisible == true else { return }
+        guard isDropdownShown else { return }
         dismissForOutsideInteraction()
     }
 
     private func dismissForOutsideInteraction() {
-        guard !isStopped, let panel = _dropdownPanel, panel.isVisible else { return }
+        guard !isStopped, let panel = _dropdownPanel, panel.isVisible, !panel.isDismissing else { return }
         // Closing ends whatever the launch exemption was protecting: the next
         // open is a deliberate user action and must be dismissible at once.
         launchExemption.disarm()
@@ -380,7 +373,6 @@ public final class StatusItemController: NSObject {
         viewModel.cancelRecordingScreenshotHotkey()
         buttonAccessibilityExpanded(false)
         panel.dismiss(animated: true)
-        scheduleContentUnloadAfterDismiss(animated: true)
     }
 
     private func configureStatusItem() {

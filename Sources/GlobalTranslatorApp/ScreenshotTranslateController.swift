@@ -13,6 +13,7 @@ public final class ScreenshotTranslateController {
     private let capturer: any RegionScreenCapturing
     private let ocr: any RegionTextRecognizing
     private let popover: any SelectionPopoverControlling
+    private let translatedImagePresenter: any ScreenshotTranslatedImagePresenting
     private let permissions: any PermissionControlling
     private let logger: any AppRuntimeLogger
     private let registrar: any HotkeyRegistering
@@ -32,6 +33,7 @@ public final class ScreenshotTranslateController {
     private var shortcut: KeyboardShortcutSpec
     private var autoCopy = false
     private var backend: BackendKind = .deepSeekCloud
+    private var optimizeMode: PromptOptimizeMode = .communicationPolish
     private var hotkeyEnabled = false
     private var runTask: Task<Void, Never>?
     private var translateTask: Task<Void, Never>?
@@ -47,10 +49,18 @@ public final class ScreenshotTranslateController {
     private var lastSavedImagePath: String?
     /// 本轮已经把截图放进剪贴板。自动复制译文必须让位，见 `autoCopyIfNeeded`。
     private var clipboardImageKept = false
+    /// 原图替换翻译浮窗持有的最近一轮产物（新一轮截图或关闭时清空）。
+    private var lastTranslatedImage: CGImage?
+    private var lastTranslatedPNGData: Data?
+    private var lastTranslatedText: String = ""
+    private var lastTranslatedRect: CGRect = .zero
+    private var isSavingTranslatedImage = false
 
     public var lastHotkeyError: String?
     public var onOpenSettings: (() -> Void)?
+    public var onOptimizeModeChange: ((PromptOptimizeMode) -> Void)?
     public var isPopoverVisible: Bool { popover.isVisible }
+    public var isTranslatedImageVisible: Bool { translatedImagePresenter.isVisible }
     public var isSelectingRegion: Bool { selector.isSelecting }
 
     public init(
@@ -84,12 +94,14 @@ public final class ScreenshotTranslateController {
         imageCopier: @escaping @Sendable (Data) -> Void = { data in
             ScreenshotImageIO.copyToClipboard(pngData: data)
         },
-        clipboardCoordinator: ClipboardBorrowCoordinator = .shared
+        clipboardCoordinator: ClipboardBorrowCoordinator = .shared,
+        translatedImagePresenter: any ScreenshotTranslatedImagePresenting = NullScreenshotTranslatedImagePresenter()
     ) {
         self.selector = selector
         self.capturer = capturer
         self.ocr = ocr
         self.popover = popover
+        self.translatedImagePresenter = translatedImagePresenter
         self.permissions = permissions
         self.logger = logger
         self.registrar = registrar
@@ -111,16 +123,46 @@ public final class ScreenshotTranslateController {
         popover.onTranslate = { [weak self] in
             self?.retryCurrent()
         }
+        popover.onOptimize = { [weak self] in
+            self?.performOptimizeCurrent()
+        }
+        popover.onOptimizeModeChange = { [weak self] mode in
+            self?.handleOptimizeModeChange(mode)
+        }
         popover.onRevealSavedImage = { [weak self] path in
             self?.fileRevealer(path)
         }
         popover.onOpenSettings = { [weak self] in
             self?.onOpenSettings?()
         }
+        popover.optimizeMode = optimizeMode
+        translatedImagePresenter.onCopyImage = { [weak self] in
+            self?.copyCurrentTranslatedImage()
+        }
+        translatedImagePresenter.onSaveImage = { [weak self] in
+            self?.saveCurrentTranslatedImage(saveAs: false)
+        }
+        translatedImagePresenter.onSaveImageAs = { [weak self] in
+            self?.saveCurrentTranslatedImage(saveAs: true)
+        }
+        translatedImagePresenter.onCopyText = { [weak self] in
+            self?.copyCurrentTranslatedText()
+        }
+        translatedImagePresenter.onRevealSavedImage = { [weak self] path in
+            self?.fileRevealer(path)
+        }
+        translatedImagePresenter.onDismiss = { [weak self] in
+            self?.clearTranslatedImageState()
+        }
     }
 
     public func setBackend(_ kind: BackendKind) {
         backend = kind
+    }
+
+    public func setOptimizeMode(_ mode: PromptOptimizeMode) {
+        optimizeMode = mode
+        popover.optimizeMode = mode
     }
 
     public func setAutoCopy(_ enabled: Bool) {
@@ -175,6 +217,8 @@ public final class ScreenshotTranslateController {
         selector.cancel()
         cancelActiveSaveAsPanel()
         cancelPresentation()
+        translatedImagePresenter.dismiss()
+        clearTranslatedImageState()
         popover.dismiss()
     }
 
@@ -203,6 +247,8 @@ public final class ScreenshotTranslateController {
         cancelActiveSaveAsPanel()
         runTask?.cancel()
         cancelPresentation()
+        translatedImagePresenter.dismiss()
+        clearTranslatedImageState()
         if isCaptureProtected() {
             logger.event("screenshot_protected_blocked", fields: [:])
             popover.dismiss()
@@ -222,6 +268,8 @@ public final class ScreenshotTranslateController {
         runTask?.cancel()
         runTask = nil
         cancelPresentation()
+        translatedImagePresenter.dismiss()
+        clearTranslatedImageState()
         popover.dismiss()
     }
 
@@ -231,7 +279,7 @@ public final class ScreenshotTranslateController {
     }
 
     public func completeSelectionForTesting(_ outcome: RegionSelectionOutcome) async {
-        await process(outcome, frozenDisplays: [], capture: captureGeneration)
+        await process(outcome, preCroppedImage: nil, capture: captureGeneration)
     }
 
     private func retryCurrent() {
@@ -239,10 +287,166 @@ public final class ScreenshotTranslateController {
             popover.dismiss()
             return
         }
-        guard let original = popover.currentContent?.original, !original.isEmpty,
-              let frame = popover.currentContent?.screenFrame else { return }
+        guard let current = popover.currentContent,
+              !current.original.isEmpty else { return }
+        let original = current.original
+        let frame = current.screenFrame
+        let preserveActions = current.allowsPromptOptimize || current.allowsRetranslate
+        runTask?.cancel()
         runTask = Task { @MainActor [weak self] in
-            await self?.presentTranslation(original: original, screenFrame: frame)
+            await self?.presentTranslation(
+                original: original,
+                screenFrame: frame,
+                preserveInteractiveActions: preserveActions
+            )
+        }
+    }
+
+    private func handleOptimizeModeChange(_ mode: PromptOptimizeMode) {
+        guard optimizeMode != mode else { return }
+        optimizeMode = mode
+        popover.optimizeMode = mode
+        onOptimizeModeChange?(mode)
+        if let content = popover.currentContent,
+           !content.original.isEmpty,
+           content.showsOptimizeAction,
+           content.status == .optimized || content.status == .optimizing,
+           !isCaptureProtected() {
+            presentOptimizeCurrent(
+                original: content.original,
+                screenFrame: content.screenFrame,
+                bypassCache: false
+            )
+        }
+    }
+
+    private func performOptimizeCurrent() {
+        guard !isCaptureProtected(),
+              let content = popover.currentContent,
+              !content.original.isEmpty,
+              content.status != .optimizing,
+              content.showsOptimizeAction else {
+            return
+        }
+        let bypassCache = content.status == .optimized
+        presentOptimizeCurrent(
+            original: content.original,
+            screenFrame: content.screenFrame,
+            bypassCache: bypassCache
+        )
+    }
+
+    private func presentOptimizeCurrent(
+        original: String,
+        screenFrame: CGRect,
+        bypassCache: Bool
+    ) {
+        runTask?.cancel()
+        runTask = nil
+        cancelPresentation()
+        guard !isCaptureProtected() else {
+            popover.dismiss()
+            return
+        }
+        let generation = presentationGeneration
+        switch backendReadiness() {
+        case .missingCloudKey:
+            presentFailure(
+                original: original,
+                message: ScreenshotTranslateSupport.missingDeepSeekKeyCopy,
+                screenFrame: screenFrame,
+                showsOpenSettingsAction: true,
+                preserveInteractiveActions: true
+            )
+            return
+        case .localNotReady:
+            presentFailure(
+                original: original,
+                message: ScreenshotTranslateSupport.localBackendNotReadyCopy,
+                screenFrame: screenFrame,
+                showsOpenSettingsAction: true,
+                preserveInteractiveActions: true
+            )
+            return
+        case .ready:
+            break
+        }
+        popover.show(.optimizing(original: original, screenFrame: screenFrame))
+        guard let activeTranslator = translator() else {
+            presentFailure(
+                original: original,
+                message: SelectionTranslateSupport.optimizeUnavailableCopy,
+                screenFrame: screenFrame,
+                showsOpenSettingsAction: true,
+                preserveInteractiveActions: true
+            )
+            return
+        }
+        let mode = optimizeMode
+        let activeBackend = backend
+        translateTask = Task { @MainActor [weak self] in
+            do {
+                let outcome = try await activeTranslator.optimizePromptStreaming(
+                    original,
+                    mode: mode,
+                    bypassCache: bypassCache
+                ) { [weak self] partial in
+                    guard let self,
+                          !Task.isCancelled,
+                          self.presentationGeneration == generation,
+                          !self.isCaptureProtected() else { return }
+                    let cleaned = SelectionTranslateSupport.cleanPromptOptimization(partial, original: original)
+                    guard !cleaned.isEmpty else { return }
+                    self.popover.show(.optimizing(
+                        original: original,
+                        screenFrame: screenFrame,
+                        message: cleaned
+                    ))
+                }
+                guard let self, !Task.isCancelled, self.presentationGeneration == generation else { return }
+                let text = SelectionTranslateSupport.cleanPromptOptimization(outcome.text, original: original)
+                if text.isEmpty {
+                    self.popover.show(.failed(
+                        original: original,
+                        message: SelectionTranslateSupport.optimizeFailedCopy,
+                        screenFrame: screenFrame
+                    ))
+                    return
+                }
+                self.popover.show(.optimized(
+                    original: original,
+                    prompt: text,
+                    screenFrame: screenFrame,
+                    sourceWasTruncated: outcome.sourceWasTruncated
+                ))
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, !Task.isCancelled, self.presentationGeneration == generation else { return }
+                self.logger.event("screenshot_optimize_failed", fields: [
+                    "status": "error",
+                    "mode": mode.rawValue,
+                    "backend": activeBackend.rawValue
+                ])
+                let message: String
+                if let selection = error as? SelectionTranslateError {
+                    switch selection {
+                    case .emptyResult, .optimizeEmptyResult:
+                        message = SelectionTranslateSupport.optimizeFailedCopy
+                    case .translatorUnavailable, .optimizeServiceUnavailable:
+                        message = SelectionTranslateSupport.optimizeUnavailableCopy
+                    case .noTranslationNeeded:
+                        message = selection.uiSafeDescription
+                    }
+                } else {
+                    message = self.describe(error)
+                }
+                self.popover.show(.failed(
+                    original: original,
+                    message: message,
+                    screenFrame: screenFrame
+                ))
+            }
         }
     }
 
@@ -275,7 +479,7 @@ public final class ScreenshotTranslateController {
         let preCapturedWindows = ScreenshotWindowDetector.onScreenWindows(
             primaryDisplayFrame: NSScreen.screens.first?.frame
         )
-        let frozenDisplays: [FrozenDisplaySnapshot]
+        var frozenDisplays: [FrozenDisplaySnapshot]
         do {
             let captured = try await capturer.captureFrozenDisplays()
             frozenDisplays = captured
@@ -288,8 +492,12 @@ public final class ScreenshotTranslateController {
         } catch {
             frozenDisplays = []
         }
-        guard !Task.isCancelled, isCurrent(capture) else { return }
+        guard !Task.isCancelled, isCurrent(capture) else {
+            frozenDisplays.removeAll(keepingCapacity: false)
+            return
+        }
         guard !isCaptureProtected() else {
+            frozenDisplays.removeAll(keepingCapacity: false)
             logger.event("screenshot_protected_blocked", fields: [:])
             popover.dismiss()
             return
@@ -298,18 +506,31 @@ public final class ScreenshotTranslateController {
             frozenDisplays: frozenDisplays,
             windowCandidates: preCapturedWindows
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            frozenDisplays.removeAll(keepingCapacity: false)
+            return
+        }
         guard !isCaptureProtected() else {
+            frozenDisplays.removeAll(keepingCapacity: false)
             logger.event("screenshot_protected_blocked", fields: [:])
             popover.dismiss()
             return
         }
-        await process(outcome, frozenDisplays: frozenDisplays, capture: capture)
+        // 裁切目标选区后立刻释放全部多屏 6K 冻结图，避免跨越 OCR 与翻译全程常驻内存。
+        let preCroppedImage: CGImage?
+        if case .completed(let result) = outcome,
+           ScreenshotTranslateSupport.isUsableRegion(result.rect) {
+            preCroppedImage = RegionCaptureFallback.cropFromFrozenDisplays(frozenDisplays, rect: result.rect)
+        } else {
+            preCroppedImage = nil
+        }
+        frozenDisplays.removeAll(keepingCapacity: false)
+        await process(outcome, preCroppedImage: preCroppedImage, capture: capture)
     }
 
     private func process(
         _ outcome: RegionSelectionOutcome,
-        frozenDisplays: [FrozenDisplaySnapshot],
+        preCroppedImage: CGImage?,
         capture: UInt64
     ) async {
         guard !Task.isCancelled, isCurrent(capture) else { return }
@@ -323,13 +544,13 @@ public final class ScreenshotTranslateController {
             logger.event("screenshot_cancelled", fields: [:])
             return
         case .completed(let result):
-            await process(result: result, frozenDisplays: frozenDisplays, capture: capture)
+            await process(result: result, preCroppedImage: preCroppedImage, capture: capture)
         }
     }
 
     private func process(
         result: ScreenshotSelectionResult,
-        frozenDisplays: [FrozenDisplaySnapshot],
+        preCroppedImage: CGImage?,
         capture: UInt64
     ) async {
         let rect = result.rect
@@ -350,8 +571,8 @@ public final class ScreenshotTranslateController {
         }
         let pipelineStartedAt = ProcessInfo.processInfo.systemUptime
         let cleanImage: CGImage
-        if let croppedFrozen = RegionCaptureFallback.cropFromFrozenDisplays(frozenDisplays, rect: rect) {
-            cleanImage = croppedFrozen
+        if let preCroppedImage {
+            cleanImage = preCroppedImage
         } else {
             do {
                 cleanImage = try await capturer.capture(rect: rect)
@@ -509,45 +730,71 @@ public final class ScreenshotTranslateController {
             break
         }
 
-        popover.show(
-            SelectionPopoverContent.loading(
-                original: "",
-                screenFrame: rect,
-                message: "正在识别文字…"
-            ).asScreenshotResult()
-        )
+        var preRecognizedText: (text: String, ocrMS: Int)?
+        if translatedImagePresenter.supportsPresentation {
+            switch await handleInPlaceImageTranslation(
+                cleanImage: cleanImage,
+                result: result,
+                rect: rect,
+                capture: capture,
+                captureMS: captureMS,
+                pipelineStartedAt: pipelineStartedAt
+            ) {
+            case .handled:
+                return
+            case .fallbackToText(let joinedText, let ocrMS):
+                guard isCurrent(capture), !isCaptureProtected() else { return }
+                preRecognizedText = (joinedText, ocrMS)
+            }
+        }
+
+        if preRecognizedText == nil {
+            popover.show(
+                SelectionPopoverContent.loading(
+                    original: "",
+                    screenFrame: rect,
+                    message: "正在识别文字…"
+                ).asScreenshotResult()
+            )
+        }
         // 并发启动截图编码/保存/复制与 OCR 识别，缩短从框选完成到首屏结果的总耗时。
         // OCR 始终使用无标注原图，避免框线/文字备注干扰识别与翻译。
         let artifactTask = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
             await self.handleImageArtifacts(cleanImage, result: result, capture: capture)
         }
-        let ocrStartedAt = ProcessInfo.processInfo.systemUptime
         let recognized: String
-        do {
-            recognized = try await ocr.recognizeJoinedText(image: cleanImage)
-            try Task.checkCancellation()
-        } catch is CancellationError {
-            return
-        } catch {
-            if needsArtifactHintsBeforePresent {
-                await artifactTask.value
+        let ocrMS: Int
+        if let preRecognizedText {
+            recognized = preRecognizedText.text
+            ocrMS = preRecognizedText.ocrMS
+        } else {
+            let ocrStartedAt = ProcessInfo.processInfo.systemUptime
+            do {
+                recognized = try await ocr.recognizeJoinedText(image: cleanImage)
+                try Task.checkCancellation()
+            } catch is CancellationError {
+                return
+            } catch {
+                if needsArtifactHintsBeforePresent {
+                    await artifactTask.value
+                }
+                guard isCurrent(capture) else { return }
+                let nsError = error as NSError
+                logger.event("screenshot_ocr_failed", fields: [
+                    "status": "error",
+                    "domain": nsError.domain,
+                    "code": String(nsError.code)
+                ])
+                presentFailure(
+                    original: "",
+                    message: ScreenshotTranslateSupport.ocrFailedCopy,
+                    screenFrame: rect
+                )
+                return
             }
-            guard isCurrent(capture) else { return }
-            let nsError = error as NSError
-            logger.event("screenshot_ocr_failed", fields: [
-                "status": "error",
-                "domain": nsError.domain,
-                "code": String(nsError.code)
-            ])
-            presentFailure(
-                original: "",
-                message: ScreenshotTranslateSupport.ocrFailedCopy,
-                screenFrame: rect
-            )
-            return
+            ocrMS = Self.elapsedMilliseconds(since: ocrStartedAt)
         }
-        let ocrMS = Self.elapsedMilliseconds(since: ocrStartedAt)
         guard isCurrent(capture) else { return }
         guard !isCaptureProtected() else {
             popover.dismiss()
@@ -607,6 +854,439 @@ public final class ScreenshotTranslateController {
                 pipelineStartedAt: pipelineStartedAt
             )
         }
+    }
+
+    private enum InPlaceTranslationOutcome {
+        case handled
+        case fallbackToText(joinedText: String, ocrMS: Int)
+    }
+
+    private func preserveOriginalImageArtifacts(
+        _ cleanImage: CGImage,
+        result: ScreenshotSelectionResult,
+        capture: UInt64
+    ) async {
+        guard saveImageEnabled || copyImageEnabled else { return }
+        if needsArtifactHintsBeforePresent {
+            await handleImageArtifacts(cleanImage, result: result, capture: capture)
+        } else {
+            Task<Void, Never> { @MainActor [weak self] in
+                guard let self else { return }
+                await self.handleImageArtifacts(cleanImage, result: result, capture: capture)
+            }
+        }
+    }
+
+    /// 原图文字替换翻译：识别带归一化坐标的文字块，批量翻译后直接把译文回填到
+    /// 截图对应位置上，并在原位置弹出可对比、复制、保存的译图浮窗。
+    /// 若 OCR 未返回块坐标（含无字截图与旧版测试桩），返回 `.fallbackToText` 复用首次 OCR 结果，
+    /// 避免二次调用完整 Vision OCR。
+    private func handleInPlaceImageTranslation(
+        cleanImage: CGImage,
+        result: ScreenshotSelectionResult,
+        rect: CGRect,
+        capture: UInt64,
+        captureMS: Int,
+        pipelineStartedAt: TimeInterval
+    ) async -> InPlaceTranslationOutcome {
+        switch backendReadiness() {
+        case .missingCloudKey:
+            translatedImagePresenter.dismiss()
+            await preserveOriginalImageArtifacts(cleanImage, result: result, capture: capture)
+            guard isCurrent(capture) else { return .handled }
+            presentFailure(
+                original: "",
+                message: ScreenshotTranslateSupport.missingDeepSeekKeyCopy,
+                screenFrame: rect,
+                showsOpenSettingsAction: true
+            )
+            return .handled
+        case .localNotReady:
+            translatedImagePresenter.dismiss()
+            await preserveOriginalImageArtifacts(cleanImage, result: result, capture: capture)
+            guard isCurrent(capture) else { return .handled }
+            presentFailure(
+                original: "",
+                message: ScreenshotTranslateSupport.localBackendNotReadyCopy,
+                screenFrame: rect,
+                showsOpenSettingsAction: true
+            )
+            return .handled
+        case .ready:
+            break
+        }
+
+        guard let activeTranslator = translator() else {
+            translatedImagePresenter.dismiss()
+            await preserveOriginalImageArtifacts(cleanImage, result: result, capture: capture)
+            guard isCurrent(capture) else { return .handled }
+            presentFailure(
+                original: "",
+                message: ScreenshotTranslateSupport.translatorUnavailableCopy,
+                screenFrame: rect,
+                showsOpenSettingsAction: true
+            )
+            return .handled
+        }
+
+        popover.dismiss()
+        translatedImagePresenter.showLoading(
+            originalImage: cleanImage,
+            screenFrame: rect,
+            statusText: "正在识别并替换图片文字…"
+        )
+
+        let ocrStartedAt = ProcessInfo.processInfo.systemUptime
+        let ocrResult: RegionOCRResult
+        do {
+            ocrResult = try await ocr.recognizeStructured(image: cleanImage)
+            try Task.checkCancellation()
+        } catch is CancellationError {
+            return .handled
+        } catch {
+            guard isCurrent(capture) else { return .handled }
+            translatedImagePresenter.dismiss()
+            await preserveOriginalImageArtifacts(cleanImage, result: result, capture: capture)
+            guard isCurrent(capture) else { return .handled }
+            let nsError = error as NSError
+            logger.event("screenshot_ocr_failed", fields: [
+                "status": "error",
+                "domain": nsError.domain,
+                "code": String(nsError.code)
+            ])
+            presentFailure(
+                original: "",
+                message: ScreenshotTranslateSupport.ocrFailedCopy,
+                screenFrame: rect
+            )
+            return .handled
+        }
+        let ocrMS = Self.elapsedMilliseconds(since: ocrStartedAt)
+        guard isCurrent(capture) else { return .handled }
+        guard !isCaptureProtected() else {
+            translatedImagePresenter.dismiss()
+            popover.dismiss()
+            return .handled
+        }
+
+        if ocrResult.blocks.isEmpty {
+            // 复用首次 OCR 结果（无论空文本或无块坐标文本），不再第二次跑完整 Vision OCR。
+            translatedImagePresenter.dismiss()
+            return .fallbackToText(joinedText: ocrResult.joinedText, ocrMS: ocrMS)
+        }
+
+        let translatableBlocks = ocrResult.blocks.filter { block in
+            switch TextFilter.selectionDecision(block.text) {
+            case .skip:
+                return false
+            case .translate, .alreadyTargetLanguage, .noTranslationNeeded:
+                return true
+            }
+        }
+        guard !translatableBlocks.isEmpty else {
+            translatedImagePresenter.dismiss()
+            await preserveOriginalImageArtifacts(cleanImage, result: result, capture: capture)
+            guard isCurrent(capture) else { return .handled }
+            logger.event("screenshot_not_translatable", fields: [:])
+            presentNoTranslationNeeded(
+                original: ocrResult.joinedText,
+                message: ScreenshotTranslateSupport.notTranslatableCopy,
+                screenFrame: rect
+            )
+            return .handled
+        }
+
+        let sourceTexts = translatableBlocks.map(\.text)
+        let combined = sourceTexts.joined(separator: "\n")
+        let direction = TextFilter.selectionDirection(combined) ?? .toChinese
+
+        let translateStartedAt = ProcessInfo.processInfo.systemUptime
+        let translatedTexts: [String]
+        do {
+            translatedTexts = try await activeTranslator.translateBlocks(sourceTexts, direction: direction)
+            try Task.checkCancellation()
+        } catch is CancellationError {
+            return .handled
+        } catch CaptureError.protected {
+            translatedImagePresenter.dismiss()
+            popover.dismiss()
+            return .handled
+        } catch {
+            guard isCurrent(capture) else { return .handled }
+            translatedImagePresenter.dismiss()
+            await preserveOriginalImageArtifacts(cleanImage, result: result, capture: capture)
+            guard isCurrent(capture) else { return .handled }
+            if let selection = error as? SelectionTranslateError, selection == .noTranslationNeeded {
+                presentNoTranslationNeeded(original: ocrResult.joinedText, screenFrame: rect)
+                return .handled
+            }
+            logger.event("screenshot_translate_failed", fields: ["status": "error", "mode": "in_place"])
+            presentFailure(
+                original: ocrResult.joinedText,
+                message: describe(error),
+                screenFrame: rect
+            )
+            return .handled
+        }
+        let translateMS = Self.elapsedMilliseconds(since: translateStartedAt)
+        guard isCurrent(capture), !isCaptureProtected() else {
+            translatedImagePresenter.dismiss()
+            return .handled
+        }
+
+        let renderBlocks: [ScreenshotTranslatedBlock] = zip(translatableBlocks, translatedTexts).map { block, translated in
+            ScreenshotTranslatedBlock(
+                boundingBox: block.boundingBox,
+                originalText: block.text,
+                translatedText: translated,
+                lineCount: block.lineCount
+            )
+        }
+        let joinedTranslated = translatedTexts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard !joinedTranslated.isEmpty else {
+            translatedImagePresenter.dismiss()
+            await preserveOriginalImageArtifacts(cleanImage, result: result, capture: capture)
+            guard isCurrent(capture) else { return .handled }
+            presentFailure(
+                original: ocrResult.joinedText,
+                message: ScreenshotTranslateSupport.message(for: .emptyResult),
+                screenFrame: rect
+            )
+            return .handled
+        }
+
+        let imageBox = SendableImage(image: cleanImage)
+        let replacedBase = await Task.detached(priority: .userInitiated) {
+            ScreenshotTranslatedImageRenderer.render(
+                blocks: renderBlocks,
+                onto: imageBox.image
+            )
+        }.value
+        guard isCurrent(capture), !isCaptureProtected() else {
+            translatedImagePresenter.dismiss()
+            return .handled
+        }
+
+        let originalForDisplay = await compositedImage(cleanImage, result: result)
+        let finalTranslatedImage = await compositedImage(replacedBase, result: result)
+        guard isCurrent(capture), !isCaptureProtected() else {
+            translatedImagePresenter.dismiss()
+            return .handled
+        }
+
+        lastTranslatedImage = finalTranslatedImage
+        lastTranslatedPNGData = nil
+        lastTranslatedText = joinedTranslated
+        lastTranslatedRect = rect
+
+        let totalMS = Self.elapsedMilliseconds(since: pipelineStartedAt)
+        logger.event("screenshot_timing", fields: [
+            "capture_ms": String(captureMS),
+            "ocr_ms": String(ocrMS),
+            "translate_ms": String(translateMS),
+            "total_ms": String(totalMS),
+            "mode": "in_place",
+            "block_count": String(renderBlocks.count)
+        ])
+
+        translatedImagePresenter.showTranslated(
+            originalImage: originalForDisplay,
+            translatedImage: finalTranslatedImage,
+            originalText: ocrResult.joinedText,
+            translatedText: joinedTranslated,
+            screenFrame: rect,
+            savedImagePath: lastSavedImagePath,
+            statusHint: nil
+        )
+
+        if saveImageEnabled || copyImageEnabled {
+            let encoded = await ScreenshotImageIO.pngDataOffMain(finalTranslatedImage)
+            guard isCurrent(capture), !isCaptureProtected() else { return .handled }
+            if let encoded {
+                lastTranslatedPNGData = encoded
+                if saveImageEnabled {
+                    let directory = URL(fileURLWithPath: saveDirectoryPath, isDirectory: true)
+                    do {
+                        let savedPath = try await saveImageData(encoded, to: directory).path
+                        guard isCurrent(capture) else { return .handled }
+                        lastSavedImagePath = savedPath
+                        translatedImagePresenter.updateSavedImagePath(savedPath)
+                        logger.event("screenshot_saved", fields: ["mode": "in_place"])
+                    } catch {
+                        guard isCurrent(capture) else { return .handled }
+                        translatedImagePresenter.updateSaveState(isSaving: false, feedback: .failed)
+                        logger.event("screenshot_save_failed", fields: ["status": "error", "mode": "in_place"])
+                    }
+                }
+                if copyImageEnabled {
+                    await clipboardCoordinator.withMainActorExclusiveAccess {
+                        guard self.isCurrent(capture), !self.isCaptureProtected() else { return }
+                        self.imageCopier(encoded)
+                        self.clipboardImageKept = true
+                        self.logger.event("screenshot_copied", fields: ["mode": "in_place"])
+                    }
+                }
+            } else if saveImageEnabled {
+                translatedImagePresenter.updateSaveState(isSaving: false, feedback: .failed)
+                logger.event("screenshot_save_failed", fields: ["status": "encode", "mode": "in_place"])
+            }
+        }
+
+        if autoCopy && !clipboardImageKept {
+            let generation = presentationGeneration
+            if clipboardCoordinator.tryAcquire() {
+                defer { clipboardCoordinator.release() }
+                performAutoCopyIfAllowed(joinedTranslated, generation: generation)
+            } else {
+                await clipboardCoordinator.withMainActorExclusiveAccess {
+                    self.performAutoCopyIfAllowed(joinedTranslated, generation: generation)
+                }
+            }
+        }
+        return .handled
+    }
+
+    private func copyCurrentTranslatedImage() {
+        guard let image = lastTranslatedImage, !isCaptureProtected() else { return }
+        let capture = captureGeneration
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let data: Data?
+            if let cached = self.lastTranslatedPNGData {
+                data = cached
+            } else {
+                data = await ScreenshotImageIO.pngDataOffMain(image)
+                if self.isCurrent(capture), let data {
+                    self.lastTranslatedPNGData = data
+                }
+            }
+            guard self.isCurrent(capture), !self.isCaptureProtected(), let data else {
+                self.translatedImagePresenter.updateCopyFeedback(.failed, target: .image)
+                return
+            }
+            await self.clipboardCoordinator.withMainActorExclusiveAccess {
+                guard self.isCurrent(capture), !self.isCaptureProtected() else { return }
+                self.imageCopier(data)
+                self.clipboardImageKept = true
+                self.translatedImagePresenter.updateCopyFeedback(.copied, target: .image)
+                self.logger.event("screenshot_copied", fields: ["mode": "in_place_manual"])
+            }
+        }
+    }
+
+    private func saveCurrentTranslatedImage(saveAs: Bool) {
+        guard !isSavingTranslatedImage,
+              let image = lastTranslatedImage,
+              !isCaptureProtected() else { return }
+        isSavingTranslatedImage = true
+        let capture = captureGeneration
+        translatedImagePresenter.updateSaveState(isSaving: true, feedback: .idle)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var finalFeedback: ScreenshotTranslatedSaveFeedback = .idle
+            defer {
+                if self.captureGeneration == capture {
+                    self.isSavingTranslatedImage = false
+                    if self.lastTranslatedImage != nil {
+                        self.translatedImagePresenter.updateSaveState(isSaving: false, feedback: finalFeedback)
+                    }
+                }
+            }
+            let data: Data?
+            if let cached = self.lastTranslatedPNGData {
+                data = cached
+            } else {
+                data = await ScreenshotImageIO.pngDataOffMain(image)
+                if self.isCurrent(capture), let data {
+                    self.lastTranslatedPNGData = data
+                }
+            }
+            guard self.isCurrent(capture), !self.isCaptureProtected() else { return }
+            guard let data else {
+                finalFeedback = .failed
+                self.logger.event("screenshot_save_failed", fields: ["status": "encode", "mode": "in_place_manual"])
+                return
+            }
+            let initialDirectory = URL(fileURLWithPath: self.saveDirectoryPath, isDirectory: true)
+            if saveAs {
+                let defaultFilename = ScreenshotImageIO.defaultFilename()
+                self.translatedImagePresenter.setModalSavePresented(true)
+                let destinationURL: URL?
+                do {
+                    defer { self.translatedImagePresenter.setModalSavePresented(false) }
+                    if let presenter = self.saveAsPanelPresenter {
+                        destinationURL = await presenter(initialDirectory, defaultFilename)
+                    } else {
+                        destinationURL = await self.presentSystemSaveAsPanel(
+                            initialDirectory: initialDirectory,
+                            defaultFilename: defaultFilename
+                        )
+                    }
+                }
+                guard self.isCurrent(capture), !self.isCaptureProtected() else { return }
+                guard let destinationURL else {
+                    self.logger.event("screenshot_save_as_cancelled", fields: ["mode": "in_place_save_as"])
+                    return
+                }
+                let rawName = destinationURL.lastPathComponent
+                let filename = destinationURL.pathExtension.isEmpty ? rawName + ".png" : rawName
+                let targetDirectory = destinationURL.deletingLastPathComponent()
+                do {
+                    let savedPath = try await self.saveImageFileData(data, to: targetDirectory, filename: filename).path
+                    guard self.isCurrent(capture) else { return }
+                    self.lastSavedImagePath = savedPath
+                    self.translatedImagePresenter.updateSavedImagePath(savedPath)
+                    finalFeedback = .saved
+                    self.logger.event("screenshot_saved", fields: ["mode": "in_place_save_as"])
+                } catch {
+                    guard self.isCurrent(capture) else { return }
+                    finalFeedback = .failed
+                    self.logger.event("screenshot_save_failed", fields: ["status": "error", "mode": "in_place_save_as"])
+                }
+            } else {
+                do {
+                    let savedPath = try await self.saveImageData(data, to: initialDirectory).path
+                    guard self.isCurrent(capture) else { return }
+                    self.lastSavedImagePath = savedPath
+                    self.translatedImagePresenter.updateSavedImagePath(savedPath)
+                    finalFeedback = .saved
+                    self.logger.event("screenshot_saved", fields: ["mode": "in_place_manual"])
+                } catch {
+                    guard self.isCurrent(capture) else { return }
+                    finalFeedback = .failed
+                    self.logger.event("screenshot_save_failed", fields: ["status": "error", "mode": "in_place_manual"])
+                }
+            }
+        }
+    }
+
+    private func copyCurrentTranslatedText() {
+        let text = lastTranslatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isCaptureProtected() else { return }
+        let capture = captureGeneration
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.clipboardCoordinator.withMainActorExclusiveAccess {
+                guard self.isCurrent(capture), !self.isCaptureProtected() else { return }
+                do {
+                    try self.pasteboardWriter(text)
+                    self.translatedImagePresenter.updateCopyFeedback(.copied, target: .text)
+                } catch {
+                    self.translatedImagePresenter.updateCopyFeedback(.failed, target: .text)
+                }
+            }
+        }
+    }
+
+    private func clearTranslatedImageState() {
+        lastTranslatedImage = nil
+        lastTranslatedPNGData = nil
+        lastTranslatedText = ""
+        lastTranslatedRect = .zero
+        isSavingTranslatedImage = false
     }
 
     /// 「提取文字」：仅对无标注原图做本地 Vision OCR，跳过翻译与不可译过滤，
@@ -701,15 +1381,25 @@ public final class ScreenshotTranslateController {
     private func presentNoTranslationNeeded(
         original: String,
         message: String = SelectionTranslateSupport.noTranslationNeededCopy,
-        screenFrame: CGRect
+        screenFrame: CGRect,
+        preserveInteractiveActions: Bool = false
     ) {
-        popover.show(withArtifactHints(
+        popover.show(finalizePopoverContent(
             SelectionPopoverContent.noTranslationNeeded(
                 original: original,
                 screenFrame: screenFrame,
                 message: message
-            ).asScreenshotResult()
+            ),
+            preserveInteractiveActions: preserveInteractiveActions
         ))
+    }
+
+    private func finalizePopoverContent(
+        _ content: SelectionPopoverContent,
+        preserveInteractiveActions: Bool
+    ) -> SelectionPopoverContent {
+        let resolved = preserveInteractiveActions ? content : content.asScreenshotResult()
+        return withArtifactHints(resolved)
     }
 
     private var needsArtifactHintsBeforePresent: Bool {
@@ -726,7 +1416,8 @@ public final class ScreenshotTranslateController {
         artifactTask: Task<Void, Never>? = nil,
         captureMS: Int = 0,
         ocrMS: Int = 0,
-        pipelineStartedAt: TimeInterval? = nil
+        pipelineStartedAt: TimeInterval? = nil,
+        preserveInteractiveActions: Bool = false
     ) async {
         cancelPresentation()
         guard !isCaptureProtected() else {
@@ -745,7 +1436,8 @@ public final class ScreenshotTranslateController {
                 original: original,
                 message: ScreenshotTranslateSupport.missingDeepSeekKeyCopy,
                 screenFrame: screenFrame,
-                showsOpenSettingsAction: true
+                showsOpenSettingsAction: true,
+                preserveInteractiveActions: preserveInteractiveActions
             )
             return
         case .localNotReady:
@@ -757,15 +1449,16 @@ public final class ScreenshotTranslateController {
                 original: original,
                 message: ScreenshotTranslateSupport.localBackendNotReadyCopy,
                 screenFrame: screenFrame,
-                showsOpenSettingsAction: true
+                showsOpenSettingsAction: true,
+                preserveInteractiveActions: preserveInteractiveActions
             )
             return
         case .ready:
             break
         }
-        popover.show(withArtifactHints(
-            SelectionPopoverContent.loading(original: original, screenFrame: screenFrame)
-                .asScreenshotResult()
+        popover.show(finalizePopoverContent(
+            SelectionPopoverContent.loading(original: original, screenFrame: screenFrame),
+            preserveInteractiveActions: preserveInteractiveActions
         ))
         guard let translator = translator() else {
             if needsArtifactHintsBeforePresent {
@@ -776,7 +1469,8 @@ public final class ScreenshotTranslateController {
                 original: original,
                 message: ScreenshotTranslateSupport.translatorUnavailableCopy,
                 screenFrame: screenFrame,
-                showsOpenSettingsAction: true
+                showsOpenSettingsAction: true,
+                preserveInteractiveActions: preserveInteractiveActions
             )
             return
         }
@@ -790,12 +1484,13 @@ public final class ScreenshotTranslateController {
                           !self.isCaptureProtected() else { return }
                     let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
-                    self.popover.show(self.withArtifactHints(
+                    self.popover.show(self.finalizePopoverContent(
                         SelectionPopoverContent.loading(
                             original: original,
                             screenFrame: screenFrame,
                             message: trimmed
-                        ).asScreenshotResult()
+                        ),
+                        preserveInteractiveActions: preserveInteractiveActions
                     ))
                 }
                 if self?.needsArtifactHintsBeforePresent == true {
@@ -819,17 +1514,19 @@ public final class ScreenshotTranslateController {
                     self.presentFailure(
                         original: original,
                         message: ScreenshotTranslateSupport.message(for: .emptyResult),
-                        screenFrame: screenFrame
+                        screenFrame: screenFrame,
+                        preserveInteractiveActions: preserveInteractiveActions
                     )
                     return
                 }
-                self.popover.show(self.withArtifactHints(
+                self.popover.show(self.finalizePopoverContent(
                     SelectionPopoverContent.translated(
                         original: original,
                         translation: text,
                         screenFrame: screenFrame,
                         sourceWasTruncated: outcome.sourceWasTruncated
-                    ).asScreenshotResult()
+                    ),
+                    preserveInteractiveActions: preserveInteractiveActions
                 ))
                 if self.clipboardCoordinator.tryAcquire() {
                     defer { self.clipboardCoordinator.release() }
@@ -850,14 +1547,19 @@ public final class ScreenshotTranslateController {
                 }
                 guard let self, !Task.isCancelled, self.presentationGeneration == generation else { return }
                 if let selection = error as? SelectionTranslateError, selection == .noTranslationNeeded {
-                    self.presentNoTranslationNeeded(original: original, screenFrame: screenFrame)
+                    self.presentNoTranslationNeeded(
+                        original: original,
+                        screenFrame: screenFrame,
+                        preserveInteractiveActions: preserveInteractiveActions
+                    )
                     return
                 }
                 self.logger.event("screenshot_translate_failed", fields: ["status": "error"])
                 self.presentFailure(
                     original: original,
                     message: self.describe(error),
-                    screenFrame: screenFrame
+                    screenFrame: screenFrame,
+                    preserveInteractiveActions: preserveInteractiveActions
                 )
             }
         }
@@ -867,16 +1569,18 @@ public final class ScreenshotTranslateController {
         original: String,
         message: String,
         screenFrame: CGRect? = nil,
-        showsOpenSettingsAction: Bool = false
+        showsOpenSettingsAction: Bool = false,
+        preserveInteractiveActions: Bool = false
     ) {
         let frame = screenFrame ?? SelectionTranslateSupport.fallbackFrame(at: mouseLocation())
-        popover.show(withArtifactHints(
+        popover.show(finalizePopoverContent(
             SelectionPopoverContent.failed(
                 original: original,
                 message: message,
                 screenFrame: frame,
                 showsOpenSettingsAction: showsOpenSettingsAction
-            ).asScreenshotResult()
+            ),
+            preserveInteractiveActions: preserveInteractiveActions
         ))
     }
 

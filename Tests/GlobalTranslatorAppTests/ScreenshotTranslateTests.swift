@@ -81,11 +81,14 @@ final class GatedImageSaver: @unchecked Sendable {
 }
 
 @MainActor
+@Suite(.serialized)
 struct ScreenshotTranslateControllerTests {
-    private func waitUntil(_ condition: @escaping () -> Bool, timeout: TimeInterval = 1) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition(), Date() < deadline {
-            try await Task.sleep(for: .milliseconds(5))
+    private func waitUntil(_ condition: @escaping () -> Bool, timeout: TimeInterval = 5) async throws {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while !condition(), ContinuousClock.now < deadline {
+            await Task.yield()
+            if condition() { break }
+            try await Task.sleep(for: .milliseconds(10))
         }
         #expect(condition())
     }
@@ -418,7 +421,10 @@ struct ScreenshotTranslateControllerTests {
             backendReadiness: { .ready }
         )
         controller.handleHotkey()
-        try await waitUntil { selector.selectCount == 1 }
+        try await waitUntil {
+            selector.selectCount == 1
+                && logger.records.contains(where: { $0.0 == "screenshot_cancelled" })
+        }
         try await Task.sleep(for: .milliseconds(20))
         #expect(popover.shown.isEmpty)
         #expect(logger.records.contains(where: { $0.0 == "screenshot_cancelled" }))
@@ -1292,5 +1298,223 @@ extension ApplicationControllerTests {
         #expect(controller.configuration.screenshotTranslateHotkey == custom)
         #expect(await store.saved.last?.screenshotTranslateHotkey == custom)
         await controller.stop()
+    }
+}
+
+extension ScreenshotTranslateControllerTests {
+    @Test
+    func inPlaceImageTranslationReplacesBlocksAndSupportsManualActions() async throws {
+        let ocr = StructuredStubRegionOCR(
+            joinedText: "Open Settings\nhttps://example.com",
+            blocks: [
+                RegionOCRBlock(
+                    text: "Open Settings",
+                    boundingBox: CGRect(x: 0.1, y: 0.5, width: 0.5, height: 0.2),
+                    lineCount: 1,
+                    confidence: 0.96
+                ),
+                RegionOCRBlock(
+                    text: "https://example.com",
+                    boundingBox: CGRect(x: 0.1, y: 0.1, width: 0.6, height: 0.15),
+                    lineCount: 1,
+                    confidence: 0.96
+                )
+            ]
+        )
+        let presenter = RecordingTranslatedImagePresenter()
+        let translator = BlockStubSelectionTranslator()
+        let popover = FakeSelectionPopover()
+        var copiedTexts: [String] = []
+        let saver = ImageArtifactRecorder()
+
+        let controller = ScreenshotTranslateController(
+            selector: FakeRegionSelector(),
+            capturer: FakeRegionCapturer(),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: RecordingLogger(),
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { translator },
+            backendReadiness: { .ready },
+            pasteboardWriter: { copiedTexts.append($0) },
+            imageSaver: { _, dir in
+                saver.recordSave(dir)
+                return dir.appendingPathComponent("in-place.png")
+            },
+            imageCopier: { _ in saver.recordCopy() },
+            translatedImagePresenter: presenter
+        )
+        controller.handleHotkey()
+        try await waitUntil { presenter.shownTranslatedCount == 1 }
+        #expect(presenter.shownLoadingCount == 1)
+        // Pure URL block must be skipped so only "Open Settings" goes to translation.
+        #expect(translator.receivedBlocks == [["Open Settings"]])
+        #expect(presenter.lastTranslatedText == "打开设置")
+        #expect(popover.currentContent == nil)
+
+        presenter.onCopyImage?()
+        try await waitUntil { saver.copiedCount == 1 && presenter.lastCopyFeedback == .copied }
+        presenter.onCopyText?()
+        try await waitUntil { copiedTexts == ["打开设置"] }
+        presenter.onSaveImage?()
+        try await waitUntil { saver.saved.count == 1 && presenter.lastSavedPath != nil }
+    }
+
+    @Test
+    func inPlaceImageTranslationFallsBackToPopoverWhenOCRReturnsNoBlocks() async throws {
+        let ocr = FakeRegionOCR()
+        ocr.text = "Hello world"
+        let presenter = RecordingTranslatedImagePresenter()
+        let popover = FakeSelectionPopover()
+        let translator = StubSelectionTranslator()
+        translator.result = "你好，世界"
+
+        let controller = ScreenshotTranslateController(
+            selector: FakeRegionSelector(),
+            capturer: FakeRegionCapturer(),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: RecordingLogger(),
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { translator },
+            backendReadiness: { .ready },
+            translatedImagePresenter: presenter
+        )
+        controller.handleHotkey()
+        try await waitUntil { popover.currentContent?.status == .translated }
+        #expect(presenter.shownTranslatedCount == 0)
+        #expect(!presenter.isVisible)
+        #expect(popover.currentContent?.displayTranslation == "你好，世界")
+    }
+
+    @Test
+    func extractedTextPopoverSupportsStreamingOptimizeAndModeAutoRerun() async throws {
+        let ocr = FakeRegionOCR()
+        ocr.text = "帮我把这段上线通知润色得更专业"
+        let popover = FakeSelectionPopover()
+        let selector = FakeRegionSelector()
+        selector.result = .completed(ScreenshotSelectionResult(
+            rect: CGRect(x: 20, y: 40, width: 200, height: 80),
+            annotations: [],
+            action: .extractText
+        ))
+        let translator = StubSelectionTranslator()
+        translator.optimizeResult = "各位好，我们计划于今日完成系统上线，届时请注意相关变更。"
+
+        var observedModes: [PromptOptimizeMode] = []
+        let controller = ScreenshotTranslateController(
+            selector: selector,
+            capturer: FakeRegionCapturer(),
+            ocr: ocr,
+            popover: popover,
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: RecordingLogger(),
+            registrar: RecordingHotkeyRegistrar(),
+            translator: { translator },
+            backendReadiness: { .ready }
+        )
+        controller.onOptimizeModeChange = { observedModes.append($0) }
+        controller.handleHotkey()
+        try await waitUntil { popover.currentContent?.status == .extractedText }
+        #expect(popover.currentContent?.showsOptimizeAction == true)
+
+        popover.simulateOptimize()
+        try await waitUntil { popover.currentContent?.status == .optimized }
+        #expect(translator.optimizedTexts == ["帮我把这段上线通知润色得更专业"])
+        #expect(translator.optimizedModes == [.communicationPolish])
+        #expect(popover.currentContent?.displayTranslation == translator.optimizeResult)
+
+        popover.simulateOptimizeMode(.wordingFix)
+        try await waitUntil { translator.optimizedModes.count == 2 && popover.currentContent?.status == .optimized }
+        #expect(observedModes == [.wordingFix])
+        #expect(translator.optimizedModes == [.communicationPolish, .wordingFix])
+    }
+}
+
+private final class StructuredStubRegionOCR: RegionTextRecognizing, @unchecked Sendable {
+    let joinedText: String
+    let blocks: [RegionOCRBlock]
+
+    init(joinedText: String, blocks: [RegionOCRBlock]) {
+        self.joinedText = joinedText
+        self.blocks = blocks
+    }
+
+    func recognizeJoinedText(image _: CGImage) async throws -> String {
+        joinedText
+    }
+
+    func recognizeStructured(image _: CGImage) async throws -> RegionOCRResult {
+        RegionOCRResult(joinedText: joinedText, blocks: blocks)
+    }
+}
+
+@MainActor
+private final class BlockStubSelectionTranslator: SelectionTranslating {
+    private(set) var receivedBlocks: [[String]] = []
+
+    func translateSelection(_ text: String) async throws -> SelectionTranslationOutcome {
+        SelectionTranslationOutcome(text: text)
+    }
+
+    func translateBlocks(_ texts: [String], direction _: SelectionTranslationDirection) async throws -> [String] {
+        receivedBlocks.append(texts)
+        return texts.map { $0 == "Open Settings" ? "打开设置" : $0 }
+    }
+
+    func optimizePrompt(_ text: String, mode _: PromptOptimizeMode) async throws -> String {
+        text
+    }
+}
+
+@MainActor
+private final class RecordingTranslatedImagePresenter: ScreenshotTranslatedImagePresenting {
+    var supportsPresentation: Bool { true }
+    private(set) var isVisible = false
+    var onCopyImage: (() -> Void)?
+    var onSaveImage: (() -> Void)?
+    var onSaveImageAs: (() -> Void)?
+    var onCopyText: (() -> Void)?
+    var onRevealSavedImage: ((String) -> Void)?
+    var onDismiss: (() -> Void)?
+
+    private(set) var shownLoadingCount = 0
+    private(set) var shownTranslatedCount = 0
+    private(set) var lastTranslatedText: String?
+    private(set) var lastSavedPath: String?
+    private(set) var lastCopyFeedback: SelectionCopyFeedback?
+
+    func showLoading(originalImage _: CGImage, screenFrame _: CGRect, statusText _: String) {
+        shownLoadingCount += 1
+        isVisible = true
+    }
+
+    func showTranslated(
+        originalImage _: CGImage,
+        translatedImage _: CGImage,
+        originalText _: String,
+        translatedText: String,
+        screenFrame _: CGRect,
+        savedImagePath: String?,
+        statusHint _: String?
+    ) {
+        shownTranslatedCount += 1
+        lastTranslatedText = translatedText
+        lastSavedPath = savedImagePath
+        isVisible = true
+    }
+
+    func updateSavedImagePath(_ path: String?) {
+        lastSavedPath = path
+    }
+
+    func updateCopyFeedback(_ feedback: SelectionCopyFeedback, target _: ScreenshotTranslatedCopyTarget) {
+        lastCopyFeedback = feedback
+    }
+
+    func dismiss() {
+        isVisible = false
     }
 }

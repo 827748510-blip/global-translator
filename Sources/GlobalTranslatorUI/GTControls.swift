@@ -185,161 +185,6 @@ extension GTActionRow where Secondary == EmptyView {
     }
 }
 
-/// Custom select: DesignToken-styled trigger and list with keyboard navigation.
-struct GTSelectField: View {
-    let options: [String]
-    @Binding var selection: String
-    var placeholder: String = "请选择"
-    var isEnabled: Bool = true
-    var onChange: (() -> Void)?
-
-    @State private var isExpanded = false
-    @State private var isTriggerHovered = false
-    @State private var hoveredOption: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: GTSpacing.xxSmall) {
-            trigger
-            if isExpanded, isEnabled, !options.isEmpty {
-                optionList
-            }
-        }
-        .onChange(of: options) { _, _ in
-            if !options.contains(selection) {
-                isExpanded = false
-            }
-        }
-        .onKeyPress(.escape) {
-            guard isExpanded else { return .ignored }
-            isExpanded = false
-            return .handled
-        }
-        .onKeyPress(.downArrow) {
-            guard isEnabled, !options.isEmpty else { return .ignored }
-            stepSelection(by: 1)
-            return .handled
-        }
-        .onKeyPress(.upArrow) {
-            guard isEnabled, !options.isEmpty else { return .ignored }
-            stepSelection(by: -1)
-            return .handled
-        }
-    }
-
-    private var trigger: some View {
-        Button {
-            guard isEnabled, !options.isEmpty else { return }
-            isExpanded.toggle()
-        } label: {
-            HStack(spacing: GTSpacing.xSmall) {
-                Text(displayedValue)
-                    .font(GTType.body)
-                    .foregroundStyle(hasValue ? GTColor.primaryText : GTColor.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: GTSpacing.xSmall)
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(GTType.caption)
-                    .foregroundStyle(GTColor.secondaryText)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, GTSpacing.small)
-            .padding(.vertical, GTSpacing.xxSmall)
-            .frame(minHeight: GTControlMetrics.fieldHeight)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isTriggerHovered ? GTColor.hoverFill : GTColor.fieldFill)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled || options.isEmpty)
-        .onHover { hovered in
-            isTriggerHovered = hovered
-        }
-        .clipShape(RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-                .strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
-        )
-        .accessibilityValue(displayedValue)
-        .accessibilityHint(options.isEmpty ? "请先测试连接以获取模型列表" : "打开或使用上下方向键切换模型")
-    }
-
-    private var optionList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(options, id: \.self) { option in
-                    let isSelected = option == selection
-                    let isHovered = option == hoveredOption
-                    Button {
-                        if selection != option {
-                            selection = option
-                            onChange?()
-                        }
-                        isExpanded = false
-                    } label: {
-                        HStack(spacing: GTSpacing.xSmall) {
-                            Text(option)
-                                .font(GTType.body)
-                                .foregroundStyle(GTColor.primaryText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: GTSpacing.xSmall)
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(GTType.caption.weight(.semibold))
-                                    .foregroundStyle(GTColor.accent)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .padding(.horizontal, GTSpacing.small)
-                        .frame(minHeight: GTControlMetrics.menuRowHeight)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            isSelected
-                                ? GTColor.accent.opacity(0.12)
-                                : (isHovered ? GTColor.hoverFill : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        hoveredOption = hovering ? option : (hoveredOption == option ? nil : hoveredOption)
-                    }
-                    .accessibilityAddTraits(isSelected ? .isSelected : AccessibilityTraits())
-                }
-            }
-        }
-        .frame(maxHeight: min(CGFloat(options.count) * GTControlMetrics.menuRowHeight, GTControlMetrics.menuListMaxHeight))
-        .background(GTColor.fieldFill)
-        .clipShape(RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-                .strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
-        )
-        .accessibilityLabel("模型列表")
-    }
-
-    private func stepSelection(by delta: Int) {
-        guard !options.isEmpty else { return }
-        if let currentIndex = options.firstIndex(of: selection) {
-            let nextIndex = (currentIndex + delta + options.count) % options.count
-            selection = options[nextIndex]
-        } else if let first = options.first {
-            selection = first
-        }
-        onChange?()
-    }
-
-    private var hasValue: Bool {
-        !selection.isEmpty
-    }
-
-    private var displayedValue: String {
-        if !selection.isEmpty { return selection }
-        return placeholder
-    }
-}
-
 /// Divides the proposed width equally across children, matching left/right
 /// edges of the row above (scene segments ↔ action buttons).
 struct GTEqualWidthHStack: Layout {
@@ -500,6 +345,7 @@ struct GTPillButtonStyle: ButtonStyle {
         let compact: Bool
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
         @State private var isHovered = false
 
         var body: some View {
@@ -507,9 +353,9 @@ struct GTPillButtonStyle: ButtonStyle {
             configuration.label
                 .font((compact ? GTType.caption : GTType.secondary).weight(variant == .primary ? .semibold : .medium))
                 .foregroundStyle(foregroundColor)
-                .padding(.horizontal, compact ? 8 : 10)
-                .padding(.vertical, compact ? 2 : 4)
-                .frame(minHeight: compact ? 22 : 26)
+                .padding(.horizontal, compact ? GTSpacing.xSmall : GTSpacing.small)
+                .padding(.vertical, GTSpacing.xxSmall)
+                .frame(minHeight: compact ? 26 : 28)
                 .background(backgroundFill)
                 .clipShape(shape)
                 .overlay(
@@ -546,7 +392,7 @@ struct GTPillButtonStyle: ButtonStyle {
                 isHovered && isEnabled ? GTColor.hoverFill : GTColor.fieldFill
             case .destructive:
                 ZStack {
-                    GTColor.cardSurface
+                    reduceTransparency ? GTColor.sectionFill : GTColor.cardSurface
                     GTColor.destructive.opacity(isHovered && isEnabled ? 0.16 : 0.08)
                 }
             }

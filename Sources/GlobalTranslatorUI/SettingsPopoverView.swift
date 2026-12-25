@@ -7,8 +7,9 @@ public struct SettingsPopoverView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     private var viewModel: SettingsViewModel
 
-    /// Height ceiling, recomputed from the screen's visible frame at show time.
-    private let maxHeight: CGFloat
+    /// Optional fixed height ceiling (primarily for previews/tests); when nil,
+    /// tracks `viewModel.popoverMaxHeight` reactively across display changes.
+    private let explicitMaxHeight: CGFloat?
     private let onPreferredHeightChange: ((CGFloat) -> Void)?
 
     @State private var headerHeight: CGFloat = 0
@@ -17,22 +18,26 @@ public struct SettingsPopoverView: View {
 
     public init(
         viewModel: SettingsViewModel,
-        maxHeight: CGFloat = GTPopoverMetrics.defaultMaxHeight,
+        maxHeight: CGFloat? = nil,
         onPreferredHeightChange: ((CGFloat) -> Void)? = nil
     ) {
         self.viewModel = viewModel
-        self.maxHeight = maxHeight
+        self.explicitMaxHeight = maxHeight
         self.onPreferredHeightChange = onPreferredHeightChange
     }
 
+    private var effectiveMaxHeight: CGFloat {
+        explicitMaxHeight ?? viewModel.popoverMaxHeight
+    }
+
     private var measuredIdealHeight: CGFloat {
-        guard headerHeight > 0, footerHeight > 0 else { return maxHeight }
+        guard headerHeight > 0, footerHeight > 0 else { return effectiveMaxHeight }
         return headerHeight + scrollContentHeight + footerHeight + GTSpacing.xSmall * 2
     }
 
     private var resolvedScrollHeight: CGFloat? {
         guard scrollContentHeight > 0, headerHeight > 0, footerHeight > 0 else { return nil }
-        let available = max(80, maxHeight - headerHeight - footerHeight - GTSpacing.xSmall * 2)
+        let available = max(80, effectiveMaxHeight - headerHeight - footerHeight - GTSpacing.xSmall * 2)
         return min(scrollContentHeight, available)
     }
 
@@ -118,7 +123,7 @@ public struct SettingsPopoverView: View {
             }
             .frame(height: resolvedScrollHeight)
             .scrollBounceBehavior(.basedOnSize)
-            .scrollIndicators(.hidden)
+            .scrollIndicators(.automatic)
 
             VStack(alignment: .leading, spacing: GTSpacing.xSmall) {
                 if viewModel.showsGitHubStarBanner {
@@ -144,7 +149,10 @@ public struct SettingsPopoverView: View {
             }
         }
         .frame(width: GTPopoverMetrics.width)
-        .frame(maxHeight: maxHeight)
+        .frame(maxHeight: effectiveMaxHeight)
+        .onChange(of: effectiveMaxHeight) { _, _ in
+            reportPreferredHeight()
+        }
         .foregroundStyle(GTColor.primaryText)
         // The rounded glass surface is owned by StatusItemController's root.
         .background(Color.clear)
@@ -159,6 +167,7 @@ public struct SettingsPopoverView: View {
             Button("删除密钥", role: .destructive) {
                 Task { await viewModel.confirmDeleteKey() }
             }
+            .disabled(viewModel.isKeyOperationInProgress)
             Button("取消", role: .cancel) {
                 viewModel.cancelDeleteKey()
             }
@@ -176,6 +185,7 @@ public struct SettingsPopoverView: View {
             Button("清除缓存", role: .destructive) {
                 Task { await viewModel.confirmClearCache() }
             }
+            .disabled(viewModel.isClearingCache)
             Button("取消", role: .cancel) {
                 viewModel.cancelClearCache()
             }
@@ -186,6 +196,6 @@ public struct SettingsPopoverView: View {
 
     private func reportPreferredHeight() {
         guard headerHeight > 0, scrollContentHeight > 0, footerHeight > 0 else { return }
-        onPreferredHeightChange?(min(maxHeight, max(240, measuredIdealHeight)))
+        onPreferredHeightChange?(min(effectiveMaxHeight, max(240, measuredIdealHeight)))
     }
 }

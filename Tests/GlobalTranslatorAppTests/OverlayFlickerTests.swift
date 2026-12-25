@@ -87,7 +87,7 @@ extension ApplicationControllerTests {
         await fixture.capture.setOffset(40)
         fixture.monitor.emit(fixture.window(revision: 2))
         try await waitForCapture { await fixture.capture.count == 2 }
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(25))
         #expect(fixture.scheduler.value?.submitCount == 1)
         #expect(fixture.scheduler.value?.cancelCount == cancellations)
         fixture.scheduler.emit(originalOutput)
@@ -125,7 +125,7 @@ extension ApplicationControllerTests {
         await fixture.capture.setOffset(60)
         fixture.monitor.emit(ActiveWindowDescriptor(pid: 42, bundleIdentifier: "qa.editor", windowID: 17, frame: CGRect(x: 0, y: 0, width: 800, height: 600), revision: 2, invalidatesOverlay: true))
         try await waitForCapture { await fixture.capture.count == 2 }
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(25))
         #expect(fixture.scheduler.value?.submitCount == 1)
         #expect(fixture.scheduler.value?.cancelCount == cancellations)
         fixture.scheduler.emit(originalOutput)
@@ -323,7 +323,7 @@ extension ApplicationControllerTests {
         for revision in 2...4 {
             fixture.monitor.emit(fixture.window(revision: UInt64(revision)))
             try await waitForCapture { await fixture.capture.count == revision }
-            for _ in 0..<20 { await Task.yield() }
+            try await Task.sleep(for: .milliseconds(25))
         }
         #expect(await fixture.capture.count == 4)
         #expect(fixture.overlay.hideCount == hideCount)
@@ -361,7 +361,7 @@ extension ApplicationControllerTests {
         await fixture.capture.setOffset(40)
         fixture.monitor.emit(fixture.window(revision: 2))
         try await waitForCapture { await fixture.capture.count == 2 }
-        for _ in 0..<20 { await Task.yield() }
+        try await waitForCapture { fixture.overlay.translations.first?.region.screenFrame.minY == 340 }
         #expect(fixture.overlay.hideCount == hides)
         #expect(fixture.overlay.translations.map(\.id) == ids)
         #expect(fixture.overlay.translations.first?.region.screenFrame.minY == 340)

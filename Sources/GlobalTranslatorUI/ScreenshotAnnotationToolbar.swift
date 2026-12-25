@@ -20,6 +20,45 @@ public final class ScreenshotAnnotationToolbarState {
     public init() {}
 }
 
+public enum ScreenshotColorPalettePlacement {
+    public static func origin(
+        forToolbarFrame toolbarFrame: CGRect,
+        paletteSize: CGSize,
+        selectionRect: CGRect,
+        in containerBounds: CGRect,
+        margin: CGFloat = 6
+    ) -> CGPoint {
+        let safeBounds = containerBounds.insetBy(dx: 8, dy: 8)
+        let maxOriginX = max(safeBounds.minX, safeBounds.maxX - paletteSize.width)
+        let maxOriginY = max(safeBounds.minY, safeBounds.maxY - paletteSize.height)
+        let alignedX = min(max(toolbarFrame.minX, safeBounds.minX), maxOriginX)
+
+        let aboveY = toolbarFrame.maxY + margin
+        let belowY = toolbarFrame.minY - paletteSize.height - margin
+        let toolbarIsBelowSelection = toolbarFrame.maxY <= selectionRect.minY + 1
+
+        let chosenY: CGFloat
+        if toolbarIsBelowSelection {
+            if belowY >= safeBounds.minY {
+                chosenY = belowY
+            } else if aboveY <= maxOriginY {
+                chosenY = aboveY
+            } else {
+                chosenY = safeBounds.minY
+            }
+        } else {
+            if aboveY <= maxOriginY {
+                chosenY = aboveY
+            } else if belowY >= safeBounds.minY {
+                chosenY = belowY
+            } else {
+                chosenY = maxOriginY
+            }
+        }
+        return CGPoint(x: alignedX, y: min(max(chosenY, safeBounds.minY), maxOriginY))
+    }
+}
+
 public enum ScreenshotToolbarPlacement {
     public static func origin(
         for selectionRect: CGRect,
@@ -125,8 +164,8 @@ struct ScreenshotAnnotationToolbarView: View {
     let state: ScreenshotAnnotationToolbarState
     var overrideReduceTransparency: Bool? = nil
     var onSelectTool: (ScreenshotAnnotationTool) -> Void
-    var onSelectColor: (ScreenshotAnnotationColor) -> Void
     var onUndo: () -> Void
+    var onRedo: (() -> Void)? = nil
     var onClear: () -> Void
     var onCancel: () -> Void
     var onSave: () -> Void
@@ -178,16 +217,6 @@ struct ScreenshotAnnotationToolbarView: View {
                 hint: "点击截图内任意位置输入文字备注 (T)"
             )
 
-            if state.showsColorPalette {
-                toolbarDivider
-                HStack(spacing: 3) {
-                    ForEach(ScreenshotAnnotationColor.allCases, id: \.self) { color in
-                        colorButton(color)
-                    }
-                }
-                .padding(.horizontal, 2)
-            }
-
             toolbarDivider
 
             iconButton(
@@ -197,6 +226,15 @@ struct ScreenshotAnnotationToolbarView: View {
                 isDisabled: !state.canUndo,
                 action: onUndo
             )
+            if let onRedo {
+                iconButton(
+                    systemImage: "arrow.uturn.forward",
+                    label: "重做标注",
+                    hint: "重做上一条撤销的标注 (⇧⌘Z)",
+                    isDisabled: !state.canRedo,
+                    action: onRedo
+                )
+            }
             iconButton(
                 systemImage: "trash",
                 label: "清空标注",
@@ -275,7 +313,7 @@ struct ScreenshotAnnotationToolbarView: View {
             Image(systemName: systemImage)
                 .font(GTType.secondary.weight(.semibold))
                 .foregroundStyle(isSelected ? GTColor.selectedSegmentText : GTColor.primaryText)
-                .frame(width: 30, height: 28)
+                .frame(minWidth: 30, minHeight: 28)
                 .background(
                     RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
                         .fill(isSelected ? GTColor.accent : (isHovered ? GTColor.hoverFill : Color.clear))
@@ -285,6 +323,118 @@ struct ScreenshotAnnotationToolbarView: View {
         .accessibilityLabel(title)
         .accessibilityValue(isSelected ? "已选中" : "未选中")
         .accessibilityHint(hint)
+    }
+
+    private func iconButton(
+        systemImage: String,
+        label: String,
+        hint: String,
+        isDisabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        ToolbarInteractiveButton(
+            reduceMotion: reduceMotion,
+            isDisabled: isDisabled,
+            pressedScale: 0.95,
+            action: action
+        ) { isHovered in
+            Image(systemName: systemImage)
+                .font(GTType.secondary.weight(.medium))
+                .foregroundStyle(isDisabled ? GTColor.secondaryText.opacity(0.42) : GTColor.primaryText)
+                .frame(minWidth: 28, minHeight: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
+                        .fill(isHovered && !isDisabled ? GTColor.hoverFill : Color.clear)
+                )
+        }
+        .disabled(isDisabled)
+        .help(hint)
+        .accessibilityLabel(label)
+        .accessibilityHint(hint)
+    }
+
+    private func actionPillButton(
+        title: String,
+        systemImage: String,
+        isPrimary: Bool,
+        hint: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        ToolbarInteractiveButton(
+            reduceMotion: reduceMotion,
+            pressedScale: 0.97,
+            action: action
+        ) { isHovered in
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(GTType.caption.weight(.semibold))
+                Text(title)
+                    .font(GTType.secondary.weight(.semibold))
+            }
+            .foregroundStyle(isPrimary ? GTColor.selectedSegmentText : GTColor.primaryText)
+            .padding(.horizontal, 10)
+            .padding(.vertical, GTSpacing.xxSmall)
+            .frame(minHeight: 28)
+            .background(
+                RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
+                    .fill(
+                        isPrimary
+                            ? GTColor.accent.opacity(isHovered ? 0.88 : 1.0)
+                            : (isHovered
+                                ? GTColor.hoverFill
+                                : (effectiveReduceTransparency ? GTColor.sectionFill : GTColor.cardSurface))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
+                    .strokeBorder(isPrimary ? Color.clear : GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
+            )
+        }
+        .help(hint)
+        .accessibilityLabel(title)
+        .accessibilityHint(hint)
+    }
+}
+
+struct ScreenshotAnnotationColorPaletteView: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let state: ScreenshotAnnotationToolbarState
+    var overrideReduceTransparency: Bool? = nil
+    var onSelectColor: (ScreenshotAnnotationColor) -> Void
+
+    private var effectiveReduceTransparency: Bool {
+        overrideReduceTransparency ?? reduceTransparency
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: GTRadius.overlay, style: .continuous)
+        Group {
+            if effectiveReduceTransparency {
+                paletteContent
+                    .background(GTColor.panelBackground)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth))
+            } else {
+                paletteContent
+                    .glassEffect(.regular, in: shape)
+            }
+        }
+        .shadow(color: Color.black.opacity(0.22), radius: 8, x: 0, y: 3)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("标注颜色")
+    }
+
+    private var paletteContent: some View {
+        HStack(spacing: 4) {
+            ForEach(ScreenshotAnnotationColor.allCases, id: \.self) { color in
+                colorButton(color)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .fixedSize()
     }
 
     private func colorButton(_ color: ScreenshotAnnotationColor) -> some View {
@@ -320,7 +470,7 @@ struct ScreenshotAnnotationToolbarView: View {
                     )
                 if isSelected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(checkmarkColor)
                 }
             }
@@ -329,73 +479,6 @@ struct ScreenshotAnnotationToolbarView: View {
         .help("\(color.accessibilityName)标注")
         .accessibilityLabel("\(color.accessibilityName)标注")
         .accessibilityValue(isSelected ? "已选中" : "未选中")
-    }
-
-    private func iconButton(
-        systemImage: String,
-        label: String,
-        hint: String,
-        isDisabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        ToolbarInteractiveButton(
-            reduceMotion: reduceMotion,
-            isDisabled: isDisabled,
-            pressedScale: 0.95,
-            action: action
-        ) { isHovered in
-            Image(systemName: systemImage)
-                .font(GTType.secondary.weight(.medium))
-                .foregroundStyle(isDisabled ? GTColor.secondaryText.opacity(0.42) : GTColor.primaryText)
-                .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-                        .fill(isHovered && !isDisabled ? GTColor.hoverFill : Color.clear)
-                )
-        }
-        .disabled(isDisabled)
-        .help(hint)
-        .accessibilityLabel(label)
-        .accessibilityHint(hint)
-    }
-
-    private func actionPillButton(
-        title: String,
-        systemImage: String,
-        isPrimary: Bool,
-        hint: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        ToolbarInteractiveButton(
-            reduceMotion: reduceMotion,
-            pressedScale: 0.97,
-            action: action
-        ) { isHovered in
-            HStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(GTType.caption.weight(.semibold))
-                Text(title)
-                    .font(GTType.secondary.weight(.semibold))
-            }
-            .foregroundStyle(isPrimary ? GTColor.selectedSegmentText : GTColor.primaryText)
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-                    .fill(
-                        isPrimary
-                            ? GTColor.accent.opacity(isHovered ? 0.88 : 1.0)
-                            : (isHovered ? GTColor.hoverFill : GTColor.cardSurface)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-                    .strokeBorder(isPrimary ? Color.clear : GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
-            )
-        }
-        .help(hint)
-        .accessibilityLabel(title)
-        .accessibilityHint(hint)
     }
 }
 
@@ -420,7 +503,6 @@ private struct ToolbarInteractiveButton<Content: View>: View {
                 pressedScale: pressedScale
             )
         )
-        .animation(.easeInOut(duration: 0.10), value: isHovered)
         .onHover { isHovered = $0 }
     }
 }
@@ -435,7 +517,7 @@ private struct ToolbarInteractiveButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(pressed && !reduceMotion ? pressedScale : 1.0)
             .animation(
-                reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.14),
+                reduceMotion ? nil : .easeOut(duration: 0.08),
                 value: pressed
             )
     }
