@@ -419,8 +419,13 @@ actor TranslatingCoordinator: TranslationCoordinating {
     }
 
     func completePlain(system _: String, user: String, backend _: BackendKind) async throws -> String {
-        let source = user.split(separator: "\n").last.map(String.init) ?? user
-        return "优化 " + source
+        let lastLine = user.split(separator: "\n").last.map(String.init) ?? user
+        if let data = lastLine.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let sourceText = json["sourceText"] as? String {
+            return "优化 " + sourceText
+        }
+        return "优化 " + lastLine
     }
 }
 

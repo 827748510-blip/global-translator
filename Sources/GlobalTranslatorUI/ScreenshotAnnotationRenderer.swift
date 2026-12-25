@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import GlobalTranslatorCore
+import os
 
 public enum ScreenshotAnnotationRenderer {
     public static let defaultLineWidth: CGFloat = 3.0
@@ -12,6 +13,30 @@ public enum ScreenshotAnnotationRenderer {
     public static let textBadgeBorderWidth: CGFloat = 1.25
     public static let textBadgeBackgroundColor = CGColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.82)
     private static let minimumBadgeWidth: CGFloat = 44
+    private static let maxMetricsCacheEntries = 256
+
+    private struct FontCacheBox: @unchecked Sendable {
+        var fonts: [Int: CTFont] = [:]
+    }
+
+    private struct SendableFont: @unchecked Sendable {
+        let value: CTFont
+    }
+
+    private struct MetricsCacheKey: Hashable, Sendable {
+        let text: String
+        let fontSizeTenths: Int
+        let maxWidthRounded: Int
+    }
+
+    private struct MetricsValue: Sendable {
+        let badgeSize: CGSize
+        let textSize: CGSize
+        let padding: CGSize
+    }
+
+    private static let fontCache = OSAllocatedUnfairLock(initialState: FontCacheBox())
+    private static let metricsCache = OSAllocatedUnfairLock(initialState: [MetricsCacheKey: MetricsValue]())
 
     public static func cgColor(for color: ScreenshotAnnotationColor) -> CGColor {
         let components = color.rgba
@@ -51,17 +76,28 @@ public enum ScreenshotAnnotationRenderer {
 
     public static func textFont(size: CGFloat) -> CTFont {
         let clampedSize = max(10, size)
-        let base = CTFontCreateUIFontForLanguage(.system, clampedSize, nil)
-            ?? CTFontCreateWithName("HelveticaNeue" as CFString, clampedSize, nil)
-        let baseDescriptor = CTFontCopyFontDescriptor(base)
-        let traits: [CFString: Any] = [
-            kCTFontWeightTrait: NSFont.Weight.semibold.rawValue
-        ]
-        let attributes: [CFString: Any] = [
-            kCTFontTraitsAttribute: traits
-        ]
-        let weightedDescriptor = CTFontDescriptorCreateCopyWithAttributes(baseDescriptor, attributes as CFDictionary)
-        return CTFontCreateWithFontDescriptor(weightedDescriptor, clampedSize, nil)
+        let key = Int((clampedSize * 10).rounded())
+        return fontCache.withLock { box -> SendableFont in
+            if let cached = box.fonts[key] {
+                return SendableFont(value: cached)
+            }
+            let base = CTFontCreateUIFontForLanguage(.system, clampedSize, nil)
+                ?? CTFontCreateWithName("HelveticaNeue" as CFString, clampedSize, nil)
+            let baseDescriptor = CTFontCopyFontDescriptor(base)
+            let traits: [CFString: Any] = [
+                kCTFontWeightTrait: NSFont.Weight.semibold.rawValue
+            ]
+            let attributes: [CFString: Any] = [
+                kCTFontTraitsAttribute: traits
+            ]
+            let weightedDescriptor = CTFontDescriptorCreateCopyWithAttributes(baseDescriptor, attributes as CFDictionary)
+            let created = CTFontCreateWithFontDescriptor(weightedDescriptor, clampedSize, nil)
+            if box.fonts.count >= 32 {
+                box.fonts.removeAll(keepingCapacity: true)
+            }
+            box.fonts[key] = created
+            return SendableFont(value: created)
+        }.value
     }
 
     public static func textBadgeMetrics(
@@ -70,6 +106,14 @@ public enum ScreenshotAnnotationRenderer {
         maxWidth: CGFloat
     ) -> (badgeSize: CGSize, textSize: CGSize, padding: CGSize) {
         let effectiveMaxTextWidth = max(minimumBadgeWidth, maxWidth - textBadgePadding.width * 2)
+        let key = MetricsCacheKey(
+            text: text,
+            fontSizeTenths: Int((max(10, fontSize) * 10).rounded()),
+            maxWidthRounded: Int(effectiveMaxTextWidth.rounded())
+        )
+        if let cached = metricsCache.withLock({ $0[key] }) {
+            return (cached.badgeSize, cached.textSize, cached.padding)
+        }
         let attrString = makeAttributedString(text: text, fontSize: fontSize, color: .red)
         let framesetter = CTFramesetterCreateWithAttributedString(attrString)
         let constraint = CGSize(width: effectiveMaxTextWidth, height: 10_000)
@@ -87,7 +131,18 @@ public enum ScreenshotAnnotationRenderer {
             width: textWidth + textBadgePadding.width * 2,
             height: textHeight + textBadgePadding.height * 2
         )
-        return (badgeSize, CGSize(width: textWidth, height: textHeight), textBadgePadding)
+        let computed = MetricsValue(
+            badgeSize: badgeSize,
+            textSize: CGSize(width: textWidth, height: textHeight),
+            padding: textBadgePadding
+        )
+        metricsCache.withLock { cache in
+            if cache.count >= maxMetricsCacheEntries {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = computed
+        }
+        return (computed.badgeSize, computed.textSize, computed.padding)
     }
 
     public static func textBadgeRect(
@@ -110,20 +165,27 @@ public enum ScreenshotAnnotationRenderer {
         annotations: [ScreenshotAnnotationItem],
         in context: CGContext,
         containerWidth: CGFloat,
-        editingTextItemID: UUID? = nil
+        editingTextItemID: UUID? = nil,
+        shadowEnabled: Bool = true
     ) {
         for item in annotations {
             if case .text = item.kind, item.id == editingTextItemID {
                 continue
             }
-            draw(item: item, in: context, containerWidth: containerWidth)
+            draw(
+                item: item,
+                in: context,
+                containerWidth: containerWidth,
+                shadowEnabled: shadowEnabled
+            )
         }
     }
 
     public static func draw(
         item: ScreenshotAnnotationItem,
         in context: CGContext,
-        containerWidth: CGFloat
+        containerWidth: CGFloat,
+        shadowEnabled: Bool = true
     ) {
         let strokeColor = cgColor(for: item.color)
         switch item.kind {
@@ -137,11 +199,13 @@ public enum ScreenshotAnnotationRenderer {
                 transform: nil
             )
             context.saveGState()
-            context.setShadow(
-                offset: CGSize(width: 0, height: -1),
-                blur: 2.5,
-                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.35)
-            )
+            if shadowEnabled {
+                context.setShadow(
+                    offset: CGSize(width: 0, height: -1),
+                    blur: 2.5,
+                    color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.35)
+                )
+            }
             context.setStrokeColor(strokeColor)
             context.setLineWidth(lineWidth)
             context.setLineJoin(.round)
@@ -152,11 +216,13 @@ public enum ScreenshotAnnotationRenderer {
         case .arrow(let start, let end, let lineWidth):
             guard let path = arrowPath(from: start, to: end, lineWidth: lineWidth) else { return }
             context.saveGState()
-            context.setShadow(
-                offset: CGSize(width: 0, height: -1),
-                blur: 2.5,
-                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.35)
-            )
+            if shadowEnabled {
+                context.setShadow(
+                    offset: CGSize(width: 0, height: -1),
+                    blur: 2.5,
+                    color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.35)
+                )
+            }
             context.setFillColor(strokeColor)
             context.addPath(path)
             context.fillPath()
@@ -180,11 +246,13 @@ public enum ScreenshotAnnotationRenderer {
                 transform: nil
             )
             context.saveGState()
-            context.setShadow(
-                offset: CGSize(width: 0, height: -1),
-                blur: 3,
-                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45)
-            )
+            if shadowEnabled {
+                context.setShadow(
+                    offset: CGSize(width: 0, height: -1),
+                    blur: 3,
+                    color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45)
+                )
+            }
             context.setFillColor(textBadgeBackgroundColor)
             context.addPath(pillPath)
             context.fillPath()

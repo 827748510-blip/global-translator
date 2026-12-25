@@ -5,11 +5,14 @@ import Testing
 import GlobalTranslatorCore
 
 @MainActor
+@Suite(.serialized)
 struct RegionSelectionOverlayTests {
-    private func waitUntil(_ condition: () -> Bool, timeout: TimeInterval = 1) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition(), Date() < deadline {
-            try await Task.sleep(for: .milliseconds(5))
+    private func waitUntil(_ condition: () -> Bool, timeout: TimeInterval = 5) async throws {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while !condition(), ContinuousClock.now < deadline {
+            await Task.yield()
+            if condition() { break }
+            try await Task.sleep(for: .milliseconds(10))
         }
         try #require(condition())
     }
@@ -342,16 +345,22 @@ struct RegionSelectionOverlayTests {
 
         overlay.addTextAnnotationForTesting("第一条", at: CGPoint(x: selStart.x + 20, y: selStart.y + 80))
         #expect(overlay.annotationsCountForTesting == 1)
+        #expect(overlay.hasToolbarRedoActionForTesting)
+        #expect(!overlay.canRedoForTesting)
 
         overlay.undoAnnotationForTesting()
         #expect(overlay.annotationsCountForTesting == 0)
+        #expect(overlay.canRedoForTesting)
 
-        overlay.redoAnnotationForTesting()
+        overlay.triggerToolbarRedoForTesting()
         #expect(overlay.annotationsCountForTesting == 1)
+        #expect(!overlay.canRedoForTesting)
 
         // Adding a new annotation clears redo history.
         overlay.undoAnnotationForTesting()
+        #expect(overlay.canRedoForTesting)
         overlay.addTextAnnotationForTesting("第二条", at: CGPoint(x: selStart.x + 30, y: selStart.y + 120))
+        #expect(!overlay.canRedoForTesting)
         overlay.redoAnnotationForTesting()
         #expect(overlay.annotationsCountForTesting == 1)
 
@@ -397,7 +406,7 @@ struct RegionSelectionOverlayTests {
         #expect(idleResult.action == .copyImage)
         #expect(idleResult.rect == expectedRect)
 
-        // 2. Active .rectangle tool: draw one box, then double-click copies annotated result.
+        // 2. Active .rectangle tool: double-click does NOT copy; stays in editing mode for fast consecutive shapes.
         let rectSelection = Task { @MainActor in
             await overlay.selectRegion()
         }
@@ -412,15 +421,20 @@ struct RegionSelectionOverlayTests {
         #expect(overlay.annotationsCountForTesting == 1)
 
         overlay.handlePointerForTesting(.down, at: insideCenter, clickCount: 2)
-        overlay.handlePointerForTesting(.up, at: insideCenter, clickCount: 1)
+        overlay.handlePointerForTesting(.dragged, at: CGPoint(x: insideCenter.x + 60, y: insideCenter.y + 40), clickCount: 1)
+        overlay.handlePointerForTesting(.up, at: CGPoint(x: insideCenter.x + 60, y: insideCenter.y + 40), clickCount: 1)
+        #expect(overlay.isSelecting)
+        #expect(overlay.isEditingSelectionForTesting)
+        #expect(overlay.annotationsCountForTesting == 2)
+        overlay.confirmSelectionForTesting(action: .copyImage)
         guard case .completed(let rectResult) = await rectSelection.value else {
-            Issue.record("expected rectangle double-click to copy")
+            Issue.record("expected rectangle selection to complete on explicit confirm")
             return
         }
         #expect(rectResult.action == .copyImage)
-        #expect(rectResult.annotations.count == 1)
+        #expect(rectResult.annotations.count == 2)
 
-        // 3. Active .arrow tool: double-click inside selection copies screenshot.
+        // 3. Active .arrow tool: double-click stays in editing mode and does not dismiss.
         let arrowSelection = Task { @MainActor in
             await overlay.selectRegion()
         }
@@ -431,11 +445,11 @@ struct RegionSelectionOverlayTests {
         overlay.selectToolForTesting(.arrow)
         overlay.handlePointerForTesting(.down, at: insideCenter, clickCount: 2)
         overlay.handlePointerForTesting(.up, at: insideCenter, clickCount: 1)
-        guard case .completed(let arrowResult) = await arrowSelection.value else {
-            Issue.record("expected arrow double-click to copy")
-            return
-        }
-        #expect(arrowResult.action == .copyImage)
+        #expect(overlay.isSelecting)
+        #expect(overlay.isEditingSelectionForTesting)
+        overlay.cancel()
+        let arrowOutcome = await arrowSelection.value
+        #expect(arrowOutcome == .cancelled)
 
         // 4. Double-clicking a detected window directly from .picking snaps and copies.
         let windowFrame = CGRect(x: primary.frame.minX + 140, y: primary.frame.minY + 140, width: 300, height: 200)
@@ -574,5 +588,238 @@ struct RegionSelectionOverlayTests {
             return
         }
         #expect(result.action == .saveImageAs)
+    }
+
+    @Test
+    func toolbarWidthStaysInvariantAndColorPaletteOpensSeparatelyWithoutDrift() async throws {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        let overlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [] }
+        )
+        let selection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        defer { overlay.cancel() }
+        try await waitUntil { overlay.isSelecting }
+
+        let selStart = CGPoint(x: primary.frame.minX + 120, y: primary.frame.minY + 120)
+        let selEnd = CGPoint(x: primary.frame.minX + 920, y: primary.frame.minY + 620)
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+        #expect(overlay.isEditingSelectionForTesting)
+
+        let frameBefore = try #require(overlay.toolbarFrameForTesting)
+        let fitBefore = try #require(overlay.toolbarFittingSizeForTesting)
+        #expect(abs(frameBefore.width - fitBefore.width) <= 0.5)
+        #expect(!overlay.isColorPaletteVisibleForTesting)
+
+        overlay.selectToolForTesting(.rectangle)
+        try await Task.sleep(for: .milliseconds(40))
+        let frameAfter = try #require(overlay.toolbarFrameForTesting)
+        let fitAfter = try #require(overlay.toolbarFittingSizeForTesting)
+        #expect(frameAfter == frameBefore)
+        #expect(abs(frameAfter.width - fitAfter.width) <= 0.5)
+        #expect(overlay.isColorPaletteVisibleForTesting)
+        let paletteFrame = try #require(overlay.colorPaletteFrameForTesting)
+        #expect(paletteFrame.width > 80)
+        #expect(!paletteFrame.intersects(frameAfter))
+
+        overlay.selectToolForTesting(.none)
+        let frameReset = try #require(overlay.toolbarFrameForTesting)
+        #expect(frameReset == frameBefore)
+        #expect(!overlay.isColorPaletteVisibleForTesting)
+
+        overlay.cancel()
+        _ = await selection.value
+    }
+
+    @Test
+    func pointerCaptureLocksOwnershipAcrossToolbarAndCanvasBoundaries() async throws {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        let overlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [] }
+        )
+        let selection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        defer { overlay.cancel() }
+        try await waitUntil { overlay.isSelecting }
+
+        let selStart = CGPoint(x: primary.frame.minX + 120, y: primary.frame.minY + 120)
+        let selEnd = CGPoint(x: primary.frame.minX + 920, y: primary.frame.minY + 620)
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+
+        let toolbarFrame = try #require(overlay.toolbarFrameForTesting)
+        let insideToolbar = CGPoint(x: toolbarFrame.midX, y: toolbarFrame.midY)
+        let insideCanvas = CGPoint(x: selStart.x + 200, y: selStart.y + 200)
+
+        // Down on toolbar -> slip onto canvas -> up on canvas must ALWAYS pass through to toolbar.
+        overlay.selectToolForTesting(.rectangle)
+        #expect(overlay.routeLocalPointerForTesting(.down, at: insideToolbar) == true)
+        #expect(overlay.routeLocalPointerForTesting(.dragged, at: insideCanvas) == true)
+        #expect(overlay.routeLocalPointerForTesting(.up, at: insideCanvas) == true)
+        #expect(overlay.annotationsCountForTesting == 0)
+
+        // Down on canvas -> drag across toolbar -> up over toolbar must stay owned by canvas and commit.
+        #expect(overlay.routeLocalPointerForTesting(.down, at: insideCanvas) == false)
+        #expect(overlay.routeLocalPointerForTesting(.dragged, at: insideToolbar) == false)
+        #expect(overlay.routeLocalPointerForTesting(.up, at: insideToolbar) == false)
+        #expect(overlay.annotationsCountForTesting == 1)
+
+        overlay.cancel()
+        _ = await selection.value
+    }
+
+    @Test
+    func movingSelectionTranslatesExistingAnnotationsWithoutOutOfBounds() async throws {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        let overlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [] }
+        )
+        let selection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        defer { overlay.cancel() }
+        try await waitUntil { overlay.isSelecting }
+
+        let selStart = CGPoint(x: primary.frame.minX + 100, y: primary.frame.minY + 100)
+        let selEnd = CGPoint(x: primary.frame.minX + 500, y: primary.frame.minY + 400)
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+
+        overlay.selectToolForTesting(.rectangle)
+        overlay.handlePointerForTesting(.down, at: CGPoint(x: selStart.x + 20, y: selStart.y + 20))
+        overlay.handlePointerForTesting(.dragged, at: CGPoint(x: selStart.x + 120, y: selStart.y + 100))
+        overlay.handlePointerForTesting(.up, at: CGPoint(x: selStart.x + 120, y: selStart.y + 100))
+        overlay.addTextAnnotationForTesting("跟随移动", at: CGPoint(x: selStart.x + 40, y: selStart.y + 200))
+
+        overlay.selectToolForTesting(.none)
+        let center = CGPoint(x: selStart.x + 200, y: selStart.y + 150)
+        overlay.handlePointerForTesting(.down, at: center)
+        overlay.handlePointerForTesting(.dragged, at: CGPoint(x: center.x + 180, y: center.y + 90))
+        overlay.handlePointerForTesting(.up, at: CGPoint(x: center.x + 180, y: center.y + 90))
+
+        overlay.confirmSelectionForTesting(action: .copyImage)
+        guard case .completed(let result) = await selection.value else {
+            Issue.record("expected completed result after moving selection")
+            return
+        }
+        #expect(result.annotations.count == 2)
+        for item in result.annotations {
+            switch item.kind {
+            case .rectangle(let r, _):
+                #expect(r.minX >= 0 && r.minY >= 0)
+                #expect(abs(r.minX - 20) < 0.5)
+                #expect(abs(r.minY - 20) < 0.5)
+            case .text(let topLeft, _, _):
+                #expect(topLeft.x >= 0 && topLeft.y >= 0)
+                #expect(abs(topLeft.x - 40) < 0.5)
+                #expect(abs(topLeft.y - 200) < 0.5)
+            case .arrow:
+                Issue.record("unexpected arrow")
+            }
+        }
+    }
+
+    @Test
+    func changingColorWhileEditingTextUpdatesEditorInPlace() async throws {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        let overlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [] }
+        )
+        let selection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        defer { overlay.cancel() }
+        try await waitUntil { overlay.isSelecting }
+
+        let selStart = CGPoint(x: primary.frame.minX + 100, y: primary.frame.minY + 100)
+        let selEnd = CGPoint(x: primary.frame.minX + 500, y: primary.frame.minY + 400)
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+
+        overlay.beginInlineTextEditorForTesting("保留文本与光标", at: CGPoint(x: selStart.x + 60, y: selStart.y + 180))
+        let originalEditorID = try #require(overlay.activeTextEditorIDForTesting)
+        overlay.selectColorForTesting(.green)
+        #expect(overlay.activeTextEditorIDForTesting == originalEditorID)
+        #expect(overlay.activeTextEditorTextForTesting == "保留文本与光标")
+        #expect(overlay.activeTextEditorColorForTesting == .green)
+
+        overlay.cancel()
+        _ = await selection.value
+    }
+
+    @Test
+    func hintBarCancelButtonReceivesClicksInBothPickingAndEditingUnlessHidden() async throws {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        let overlay = RegionSelectionOverlayController(
+            screensProvider: { [primary] },
+            windowCandidatesProvider: { [] }
+        )
+        let selection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        defer { overlay.cancel() }
+        try await waitUntil { overlay.isSelecting }
+
+        // 1. Picking phase: hint bar hit passes through to SwiftUI button.
+        let pickingHintFrame = try #require(overlay.hintFrameInScreenForTesting)
+        let pickingHintCenter = CGPoint(x: pickingHintFrame.midX, y: pickingHintFrame.midY)
+        #expect(overlay.routeLocalPointerForTesting(.down, at: pickingHintCenter) == true)
+        #expect(overlay.routeLocalPointerForTesting(.up, at: pickingHintCenter) == true)
+
+        // 2. Editing phase with selection in lower screen area: hint bar stays visible and clickable.
+        let selStart = CGPoint(x: primary.frame.minX + 120, y: primary.frame.minY + 100)
+        let selEnd = CGPoint(x: primary.frame.minX + 520, y: primary.frame.minY + 340)
+        overlay.handlePointerForTesting(.down, at: selStart)
+        overlay.handlePointerForTesting(.dragged, at: selEnd)
+        overlay.handlePointerForTesting(.up, at: selEnd)
+        #expect(overlay.isEditingSelectionForTesting)
+
+        let editingHintFrame = try #require(overlay.hintFrameInScreenForTesting)
+        let cancelArea = CGPoint(x: editingHintFrame.maxX - 24, y: editingHintFrame.midY)
+        let insideCanvas = CGPoint(x: selStart.x + 120, y: selStart.y + 120)
+
+        overlay.selectToolForTesting(.rectangle)
+        #expect(overlay.routeLocalPointerForTesting(.down, at: cancelArea) == true)
+        #expect(overlay.routeLocalPointerForTesting(.dragged, at: insideCanvas) == true)
+        #expect(overlay.routeLocalPointerForTesting(.up, at: insideCanvas) == true)
+        #expect(overlay.annotationsCountForTesting == 0)
+
+        overlay.cancel()
+        let firstOutcome = await selection.value
+        #expect(firstOutcome == .cancelled)
+
+        // 3. Editing phase when selection collides with top hint bar: hint hides and does not block canvas.
+        let topSelection = Task { @MainActor in
+            await overlay.selectRegion()
+        }
+        try await waitUntil { overlay.isSelecting }
+        let topStart = CGPoint(x: primary.frame.minX + 100, y: primary.frame.maxY - 200)
+        let topEnd = CGPoint(x: primary.frame.minX + 700, y: primary.frame.maxY - 8)
+        overlay.handlePointerForTesting(.down, at: topStart)
+        overlay.handlePointerForTesting(.dragged, at: topEnd)
+        overlay.handlePointerForTesting(.up, at: topEnd)
+        #expect(overlay.isEditingSelectionForTesting)
+        #expect(overlay.hintFrameInScreenForTesting == nil)
+        #expect(overlay.routeLocalPointerForTesting(.down, at: CGPoint(x: editingHintFrame.midX, y: editingHintFrame.midY)) == false)
+        #expect(overlay.routeLocalPointerForTesting(.up, at: CGPoint(x: editingHintFrame.midX, y: editingHintFrame.midY)) == false)
+
+        overlay.cancel()
+        _ = await topSelection.value
     }
 }

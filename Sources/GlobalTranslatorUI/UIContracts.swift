@@ -209,4 +209,12 @@ public protocol SettingsActions: AnyObject {
     func openGitHubRepository()
     func dismissGitHubStarPrompt()
     func quit()
+    /// Notifies the host panel when a confirmation dialog is presented or dismissed
+    /// so the non-activating settings dropdown does not collapse during focus changes.
+    func setModalDialogPresented(_ presented: Bool)
+}
+
+@MainActor
+public extension SettingsActions {
+    func setModalDialogPresented(_ presented: Bool) {}
 }

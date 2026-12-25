@@ -1,7 +1,11 @@
+import CoreGraphics
 import Foundation
+import JavaScriptCore
 import Testing
 @testable import GlobalTranslatorApp
+import GlobalTranslatorCapture
 import GlobalTranslatorCore
+import GlobalTranslatorEngine
 import GlobalTranslatorRuntime
 
 private actor FakeOllamaLifecycle: OllamaLifecycleControlling {
@@ -238,6 +242,306 @@ struct HomebrewOllamaLifecycleTests {
         #expect(result.exitCode == 0)
         #expect(result.output.utf8.count >= 200_000)
     }
+
+    @Test
+    func systemRunnerCapsOutputAt256KiBCancelsAndSanitizesEnvironment() async throws {
+        let oversized = try await SystemOllamaCommandRunner().run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "python3 - <<'EOF'\nprint('x' * 400000)\nEOF"],
+            timeout: 5
+        )
+        #expect(oversized.exitCode == 0)
+        #expect(oversized.output.utf8.count <= SystemOllamaCommandRunner.maximumOutputBytes)
+
+        let sanitized = SystemOllamaCommandRunner.sanitizedEnvironment(source: [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/test",
+            "USER": "test",
+            "TMPDIR": "/tmp",
+            "LANG": "en_US.UTF-8",
+            "DEEPSEEK_API_KEY": "sk-secret-must-not-leak",
+            "DYLD_INSERT_LIBRARIES": "/evil.dylib"
+        ])
+        #expect(sanitized["DEEPSEEK_API_KEY"] == nil)
+        #expect(sanitized["DYLD_INSERT_LIBRARIES"] == nil)
+        #expect(sanitized["HOMEBREW_NO_AUTO_UPDATE"] == "1")
+        #expect(sanitized["HOME"] == "/Users/test")
+
+        let task = Task {
+            try await SystemOllamaCommandRunner().run(
+                executable: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["10"],
+                timeout: 10
+            )
+        }
+        try? await Task.sleep(for: .milliseconds(60))
+        let start = ContinuousClock.now
+        task.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        #expect(ContinuousClock.now - start < .seconds(2))
+    }
+
+    @Test
+    func discoverBrewRejectsSymlinkAndWorldWritableBinaries() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gt-brew-trust-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let realBrew = dir.appendingPathComponent("brew")
+        try Data("#!/bin/sh\n".utf8).write(to: realBrew)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: realBrew.path)
+        #expect(HomebrewOllamaLifecycle.discoverBrew(candidates: [realBrew.path])?.path == realBrew.path)
+
+        let symlinkBrew = dir.appendingPathComponent("brew-link")
+        try FileManager.default.createSymbolicLink(at: symlinkBrew, withDestinationURL: realBrew)
+        #expect(HomebrewOllamaLifecycle.discoverBrew(candidates: [symlinkBrew.path]) == nil)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: realBrew.path)
+        #expect(HomebrewOllamaLifecycle.discoverBrew(candidates: [realBrew.path]) == nil)
+    }
+}
+
+struct CDPAndSessionHardeningTests {
+    @Test
+    func cdpReplacementScriptsPreserveDollarTokensVerbatim() throws {
+        let replacement = "价格 $100 原文 $& 双符号 $$ 后缀 $'"
+        let expression = try CDPInPageTranslator.applyExpression(for: ["0": replacement])
+        #expect(expression.contains("() => m[id]"))
+        #expect(CDPInPageTranslator.extractScript.contains("() => entry.translation"))
+
+        let context = try #require(JSContext())
+        context.evaluateScript("""
+        var window = {};
+        var textNode = { isConnected: true, nodeValue: "  Price here  " };
+        window.__gtTranslator = {
+            nodes: { "0": textNode },
+            requested: { "0": "Price here" },
+            entries: {}
+        };
+        """)
+        _ = context.evaluateScript(expression)
+        let applied = context.evaluateScript("textNode.nodeValue")?.toString()
+        #expect(applied == "  " + replacement + "  ")
+    }
+
+    @Test
+    func cdpWebSocketClientDispatchesOutOfOrderConcurrentResponsesByRequestID() async throws {
+        let transport = OutOfOrderCDPTransport()
+        let client = CDPWebSocketClient(transport: transport)
+        let emptyParams = Data("{}".utf8)
+        async let firstData = client.sendRawRPC(method: "Method.one", paramsData: emptyParams, timeoutSeconds: 3)
+        async let secondData = client.sendRawRPC(method: "Method.two", paramsData: emptyParams, timeoutSeconds: 3)
+        let (d1, d2) = try await (firstData, secondData)
+        let r1 = try #require(try JSONSerialization.jsonObject(with: d1) as? [String: Any])
+        let r2 = try #require(try JSONSerialization.jsonObject(with: d2) as? [String: Any])
+        #expect(r1["echo"] as? String == "Method.one")
+        #expect(r2["echo"] as? String == "Method.two")
+        await client.close()
+    }
+
+    @Test
+    func liveBridgeBackendIsNonPreemptingSerialBackend() throws {
+        let factory = LiveTranslationBackendFactory()
+        let config = AppConfiguration(backend: .local, localModel: "qwen")
+        let bridge = try factory.makeBridgeBackend(
+            kind: .local,
+            configuration: config,
+            credentials: RecordingCredentialStore(value: nil)
+        )
+        #expect(bridge is SerializingTranslationBackend)
+    }
+
+    @Test
+    @MainActor
+    func streamingSelectionEchoSkipsDuplicatePlainSelectionFallback() async throws {
+        let backend = EchoingSelectionBackend()
+        let coordinator = TranslationCoordinator(
+            backends: [backend],
+            permissions: FakePermissionController(snapshot: .allGranted)
+        )
+        let session = TranslationSession(
+            monitor: FakeWindowMonitor(),
+            capture: StubCapturePipeline(),
+            overlay: FakeOverlay(),
+            permissions: FakePermissionController(snapshot: .allGranted),
+            coordinatorFactory: { _, _ in coordinator },
+            schedulerFactory: { _, _, _ in NoopTranslationScheduler() },
+            logger: NullAppRuntimeLogger(),
+            statusHandler: { _ in }
+        )
+        session.configure(
+            backends: [backend],
+            backend: .local,
+            model: "qwen",
+            visionFallbackEnabled: false
+        )
+        await #expect(throws: SelectionTranslateError.emptyResult) {
+            _ = try await session.translateSelectionStreaming("Please review the pull request") { _ in }
+        }
+        // 1 streaming call + 1 structured retry, and ZERO duplicate completePlain fallback calls.
+        #expect(await backend.streamCalls == 1)
+        #expect(await backend.translateCalls == 1)
+        #expect(await backend.completePlainCalls == 0)
+    }
+
+    @Test
+    @MainActor
+    func inPageFailureLogsFixedErrorCodeWithoutRawExceptionText() async throws {
+        let logger = RecordingLogger()
+        let failingInPage = FailingRawJSInPageTranslator()
+        let session = TranslationSession(
+            monitor: FakeWindowMonitor(),
+            capture: StubCapturePipeline(),
+            overlay: FakeOverlay(),
+            permissions: FakePermissionController(snapshot: .allGranted),
+            coordinatorFactory: { backends, sink in TranslationCoordinator(backends: backends, eventSink: sink) },
+            schedulerFactory: { _, _, _ in NoopTranslationScheduler() },
+            logger: logger,
+            statusHandler: { _ in },
+            inPage: failingInPage,
+            translatedBundleIdentifiers: ["com.google.Chrome"]
+        )
+        session.configure(
+            backends: [StubBackend(kind: .local)],
+            backend: .local,
+            model: "qwen",
+            visionFallbackEnabled: false
+        )
+        session.start()
+        session.handleWindow(ActiveWindowDescriptor(
+            pid: 42,
+            bundleIdentifier: "com.google.Chrome",
+            windowID: 1,
+            frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            revision: 1
+        ))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !logger.records.contains(where: { $0.0 == "inpage_failed" }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let record = try #require(logger.records.first(where: { $0.0 == "inpage_failed" }))
+        #expect(record.1["reason"] == CDPErrorCode.scriptException.rawValue)
+        #expect(record.1["reason"]?.contains("SECRET_PAGE_CONTENT") != true)
+        session.stop()
+    }
+}
+
+private struct StubCapturePipeline: CapturePipelining {
+    func capture(_ descriptor: ActiveWindowDescriptor) async throws -> CaptureSnapshot {
+        CaptureSnapshot(window: CapturedWindow(descriptor: descriptor, regions: [], source: .accessibility))
+    }
+}
+
+private actor OutOfOrderCDPTransport: CDPWebSocketTransport {
+    private var queue: [Data] = []
+    private var waiters: [CheckedContinuation<Data, any Error>] = []
+    private var closed = false
+    private var buffered: [(id: Int, method: String)] = []
+
+    func sendText(_ text: String) async throws {
+        guard !closed,
+              let data = text.data(using: .utf8),
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = json["id"] as? Int,
+              let method = json["method"] as? String else {
+            return
+        }
+        buffered.append((id: id, method: method))
+        // Once two requests are in flight, deliver responses in REVERSE order
+        // plus an unrelated Runtime event in between.
+        if buffered.count == 2 {
+            enqueue(Data(#"{"method":"Runtime.consoleAPICalled","params":{}}"#.utf8))
+            for item in buffered.reversed() {
+                let response = try JSONSerialization.data(withJSONObject: [
+                    "id": item.id,
+                    "result": ["echo": item.method]
+                ])
+                enqueue(response)
+            }
+            buffered.removeAll()
+        }
+    }
+
+    func receiveMessage() async throws -> Data {
+        if !queue.isEmpty {
+            return queue.removeFirst()
+        }
+        if closed {
+            throw CancellationError()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            if !queue.isEmpty {
+                continuation.resume(returning: queue.removeFirst())
+            } else if closed {
+                continuation.resume(throwing: CancellationError())
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+
+    nonisolated func close() {
+        Task { await self.finish() }
+    }
+
+    private func enqueue(_ payload: Data) {
+        if !waiters.isEmpty {
+            waiters.removeFirst().resume(returning: payload)
+        } else {
+            queue.append(payload)
+        }
+    }
+
+    private func finish() {
+        guard !closed else { return }
+        closed = true
+        let pending = waiters
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+}
+
+private actor EchoingSelectionBackend: TranslationBackend {
+    let kind: BackendKind = .local
+    private(set) var streamCalls = 0
+    private(set) var translateCalls = 0
+    private(set) var completePlainCalls = 0
+
+    func healthCheck() async -> BackendHealth {
+        BackendHealth(status: .healthy, message: "ok")
+    }
+
+    func translate(_ request: TranslationRequest) async throws -> TranslationResult {
+        translateCalls += 1
+        throw TranslationError.invalidResponse("translation copied the source")
+    }
+
+    func completePlain(system _: String, user: String) async throws -> String {
+        completePlainCalls += 1
+        return user
+    }
+
+    func streamPlain(
+        system _: String,
+        user: String,
+        onDelta _: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        streamCalls += 1
+        return user
+    }
+}
+
+private final class FailingRawJSInPageTranslator: InPageTranslating, @unchecked Sendable {
+    func isApplicable(bundleIdentifier _: String, windowPID _: Int32) async -> Bool { true }
+    func extract(windowRevision _: UInt64) async throws -> [InPageText] {
+        throw CDPError.failed(.scriptException)
+    }
+    func apply(_ replacements: [InPageReplacement]) async throws {}
 }
 
 @MainActor
@@ -335,11 +639,13 @@ extension ApplicationControllerTests {
     }
 
     private func waitForLifecycle(
-        timeout: TimeInterval = 2,
+        timeout: TimeInterval = 5,
         _ condition: @escaping () async -> Bool
     ) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !(await condition()), Date() < deadline {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while !(await condition()), ContinuousClock.now < deadline {
+            await Task.yield()
+            if await condition() { break }
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(await condition())

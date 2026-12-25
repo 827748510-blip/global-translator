@@ -67,7 +67,7 @@ extension GlobalTranslatorEngineTests {
     @Test
     @MainActor
     func schedulerDebouncesBurstAndDeliversOnMainActor() async throws {
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             TranslationResult(windowRevision: request.windowRevision, translations: [
                 Translation(segmentId: request.items[0].id, simplifiedChineseText: "好")
             ])

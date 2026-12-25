@@ -78,7 +78,7 @@ public extension AXAttributeReading {
         let rawRole = role(of: element)
         let rawSubrole = subrole(of: element)
         let frame = frame(of: element)
-        if rawRole == "AXTextField" && rawSubrole == "AXSecureTextField" {
+        if SystemAXAttributeReader.isSecureRole(role: rawRole, subrole: rawSubrole) {
             return AXNodeAttributeBatch(
                 role: rawRole,
                 subrole: rawSubrole,
@@ -189,61 +189,96 @@ public final class SystemAXAttributeReader: AXAttributeReading, @unchecked Senda
         return (copyValue(raw, kAXHiddenAttribute as CFString) as? Bool) ?? false
     }
 
-    private nonisolated(unsafe) static let batchAttributeNames: CFArray = [
+    static func isSecureRole(role: String?, subrole: String?) -> Bool {
+        role == "AXSecureTextField"
+            || subrole == "AXSecureTextField"
+            || role == "AXPasswordField"
+            || subrole == "AXPasswordField"
+    }
+
+    private nonisolated(unsafe) static let metadataAttributeNames: CFArray = [
         kAXRoleAttribute as CFString,
         kAXSubroleAttribute as CFString,
-        kAXValueAttribute as CFString,
-        kAXTitleAttribute as CFString,
-        kAXDescriptionAttribute as CFString,
         kAXPositionAttribute as CFString,
         kAXSizeAttribute as CFString,
         kAXHiddenAttribute as CFString
+    ] as CFArray
+
+    private nonisolated(unsafe) static let textAttributeNames: CFArray = [
+        kAXValueAttribute as CFString,
+        kAXTitleAttribute as CFString,
+        kAXDescriptionAttribute as CFString
     ] as CFArray
 
     public func batchAttributes(of element: AXElement) -> AXNodeAttributeBatch {
         guard let raw = element.rawValue else {
             return AXNodeAttributeBatch(role: nil, subrole: nil, value: nil, title: nil, description: nil, frame: nil, isHidden: false)
         }
-        var valuesRef: CFArray?
-        let status = AXUIElementCopyMultipleAttributeValues(raw, Self.batchAttributeNames, [], &valuesRef)
-        guard status == .success, let array = valuesRef as? [Any], array.count == 8 else {
-            return AXNodeAttributeBatch(
-                role: role(of: element),
-                subrole: subrole(of: element),
-                value: value(of: element),
-                title: title(of: element),
-                description: description(of: element),
-                frame: frame(of: element),
-                isHidden: isHidden(element)
-            )
-        }
-        let rawRole = array[0] as? String
-        let rawSubrole = array[1] as? String
-        let rawValue = array[2] as? String
-        let rawTitle = array[3] as? String
-        let rawDescription = array[4] as? String
+        // Step 1: read role/subrole/geometry/hidden FIRST so password fields
+        // (`AXSecureTextField` / `AXPasswordField`) never trigger an IPC read
+        // of `kAXValueAttribute`.
+        var metaRef: CFArray?
+        let metaStatus = AXUIElementCopyMultipleAttributeValues(raw, Self.metadataAttributeNames, [], &metaRef)
+        let rawRole: String?
+        let rawSubrole: String?
         let rect: CGRect?
-        if CFGetTypeID(array[5] as CFTypeRef) == AXValueGetTypeID(),
-           CFGetTypeID(array[6] as CFTypeRef) == AXValueGetTypeID() {
-            let posVal = unsafeDowncast(array[5] as CFTypeRef, to: AXValue.self)
-            let sizeVal = unsafeDowncast(array[6] as CFTypeRef, to: AXValue.self)
-            var point = CGPoint.zero
-            var dimensions = CGSize.zero
-            if AXValueGetValue(posVal, .cgPoint, &point), AXValueGetValue(sizeVal, .cgSize, &dimensions) {
-                rect = CGRect(origin: point, size: dimensions)
+        let hidden: Bool
+        if metaStatus == .success, let meta = metaRef as? [Any], meta.count == 5 {
+            rawRole = meta[0] as? String
+            rawSubrole = meta[1] as? String
+            if CFGetTypeID(meta[2] as CFTypeRef) == AXValueGetTypeID(),
+               CFGetTypeID(meta[3] as CFTypeRef) == AXValueGetTypeID() {
+                let posVal = unsafeDowncast(meta[2] as CFTypeRef, to: AXValue.self)
+                let sizeVal = unsafeDowncast(meta[3] as CFTypeRef, to: AXValue.self)
+                var point = CGPoint.zero
+                var dimensions = CGSize.zero
+                if AXValueGetValue(posVal, .cgPoint, &point), AXValueGetValue(sizeVal, .cgSize, &dimensions) {
+                    rect = CGRect(origin: point, size: dimensions)
+                } else {
+                    rect = nil
+                }
             } else {
                 rect = nil
             }
+            hidden = (meta[4] as? Bool) ?? false
         } else {
-            rect = nil
+            rawRole = role(of: element)
+            rawSubrole = subrole(of: element)
+            rect = frame(of: element)
+            hidden = isHidden(element)
         }
-        let hidden = (array[7] as? Bool) ?? false
+
+        if Self.isSecureRole(role: rawRole, subrole: rawSubrole) {
+            return AXNodeAttributeBatch(
+                role: rawRole,
+                subrole: rawSubrole,
+                value: nil,
+                title: nil,
+                description: nil,
+                frame: rect,
+                isHidden: hidden
+            )
+        }
+
+        var textRef: CFArray?
+        let textStatus = AXUIElementCopyMultipleAttributeValues(raw, Self.textAttributeNames, [], &textRef)
+        if textStatus == .success, let textArray = textRef as? [Any], textArray.count == 3 {
+            return AXNodeAttributeBatch(
+                role: rawRole,
+                subrole: rawSubrole,
+                value: textArray[0] as? String,
+                title: textArray[1] as? String,
+                description: textArray[2] as? String,
+                frame: rect,
+                isHidden: hidden
+            )
+        }
         return AXNodeAttributeBatch(
             role: rawRole,
             subrole: rawSubrole,
-            value: rawValue,
-            title: rawTitle,
-            description: rawDescription,
+            value: value(of: element),
+            title: title(of: element),
+            description: description(of: element),
             frame: rect,
             isHidden: hidden
         )

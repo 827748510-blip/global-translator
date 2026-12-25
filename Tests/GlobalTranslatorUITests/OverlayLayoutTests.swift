@@ -136,6 +136,7 @@ struct OverlayLayoutTests {
 }
 
 @MainActor
+@Suite(.serialized)
 struct OverlayPanelControllerTests {
     private let visibleFrames = [CGRect(x: 0, y: 0, width: 1440, height: 875)]
 
@@ -287,5 +288,28 @@ struct OverlayPanelControllerTests {
         )
         #expect(first == second)
         #expect(first.width > 0 && first.height > 0)
+    }
+
+    @Test
+    func appearanceChangeRecolorsExistingPatchesImmediately() throws {
+        let controller = OverlayPanelController(visibleFramesProvider: { self.visibleFrames })
+        let region = makeRegion(frame: CGRect(x: 100, y: 300, width: 200, height: 24))
+        controller.update(translations: [RenderedTranslation(region: region, text: "外观联动测试")], revision: 1)
+
+        let lightAppearance = try #require(NSAppearance(named: .aqua))
+        let darkAppearance = try #require(NSAppearance(named: .darkAqua))
+
+        controller.applyAppearanceForTesting(lightAppearance)
+        let lightColors = try #require(controller.patchColorsForTesting(for: region.id))
+        let lightBG = try #require(lightColors.background.flatMap(NSColor.init(cgColor:))?.usingColorSpace(.sRGB))
+
+        controller.applyAppearanceForTesting(darkAppearance)
+        let darkColors = try #require(controller.patchColorsForTesting(for: region.id))
+        let darkBG = try #require(darkColors.background.flatMap(NSColor.init(cgColor:))?.usingColorSpace(.sRGB))
+
+        #expect(lightBG.brightnessComponent > 0.85)
+        #expect(darkBG.brightnessComponent < 0.45)
+        #expect(lightColors.foreground != darkColors.foreground)
+        controller.hideAll()
     }
 }

@@ -34,12 +34,12 @@
 
 | 安全维度 | 具体设计承诺与实现机制 |
 | :--- | :--- |
-| **API Key 存储** | 仅保存在 macOS 系统 **Keychain**（有 entitlement 时优先走数据保护钥匙串并禁止 iCloud 同步，仅在缺少 entitlement 时安全回退至登录钥匙串）；绝不写入 `config.json`、进程参数、环境变量、缓存或日志。写入前剔除空白并拦截控制字符与非 ASCII 字符，防止请求头注入。 |
-| **截图与画面数据** | 截图翻译仅在本机内存执行 Vision OCR，**绝不向云端或本地大模型发送局部截图**；窗口滚动变化检测仅在内存保留最高 4 帧/秒、`256×256` 的量化样本用于比对，不落盘、不上传；开启「保存截图」时采用 `O_EXCL\|O_NOFOLLOW` 原子落盘并强制 `0600` 权限。 |
+| **API Key 存储** | 仅保存在 macOS 系统 **Keychain**（有 entitlement 时优先走数据保护钥匙串并清理 Login 钥匙串遗留旧项，回退至登录钥匙串时同样强制禁止 iCloud 同步）；内存读缓冲按周期收敛并在删除或失效时 `memset_s` 清零；绝不写入 `config.json`、进程参数、环境变量、缓存或日志。写入前剔除空白并拦截控制字符与非 ASCII 字符，防止请求头注入。 |
+| **截图与画面数据** | 截图翻译仅在本机内存执行 Vision OCR，**绝不向云端或本地大模型发送局部截图**；窗口滚动变化检测仅在内存保留最高 4 帧/秒、`256×256` 的量化样本用于比对，不落盘、不上传；开启「保存截图」时校验目录属主、非全局可写与逐级符号链接，采用 `O_EXCL\|O_NOFOLLOW` + `fsync` 原子落盘并强制 `0600` 权限。 |
 | **视频与系统音频** | 常规视觉流强制 `capturesAudio = false`；仅在显式开启「视频翻译」且页面无外语字幕及匹配浏览器窗口时才启动独立系统/窗口音频流（`captureMicrophone = false`，永不触碰麦克风）。音频仅在本地交由经属主与权限校验的 `whisper.cpp` 转写，临时切片权限为 `0600` 且转写完立即删除，**音频永不出本机**。 |
-| **文本与日志脱敏** | 原文、译文与内存 LRU 缓存仅存于进程内存，退出即清空；`~/Library/Application Support/GlobalTranslator/config.json` 与 `~/Library/Logs/GlobalTranslator/`（含 `cli.log`）均强制 `0600` 权限，日志仅记录状态枚举、字符计数与耗时，不含任何原文或译文。 |
-| **安全输入与剪贴板** | 检测到密码输入框（`SecureTextField`）、系统安全输入开启或系统锁屏时，立即全链路阻断划词、截图、桥接与音频采集；滑词翻译的 `⌘C` 兜底会跳过 1Password / `ConcealedType` / `TransientType` 等敏感剪贴板并确认原剪贴板可完整备份后才执行，读取后在不可打断窗口内原样恢复。 |
-| **本地桥与运行时边界** | `:9233` 扩展桥仅绑定回环 `127.0.0.1`，严格校验 `Host`、`Origin` 白名单、连接数/并发与令牌桶限流，按 `pageOrigin` 隔离缓存；应用默认启用 **Hardened Runtime**（`--options runtime`）打包。 |
+| **文本与日志脱敏** | 原文、译文与内存 LRU 缓存仅存于进程内存，退出即清空；`~/Library/Application Support/GlobalTranslator/config.json`（含损坏备份 `config.json.corrupt`）与 `~/Library/Logs/GlobalTranslator/`（含 `runtime.log` 与 `cli.log`）均强制 `0600` 权限、`O_NOFOLLOW` 写入与 `1 MiB × 3` 脱敏轮转，日志仅记录状态枚举、字符计数与耗时，不含任何原文或译文。 |
+| **安全输入与剪贴板** | 实时监听锁屏/解锁/会话切换并实时探测聚焦密码框（`AXSecureTextField` / `AXPasswordField`）与系统安全输入，命中时立即全链路阻断划词、截图、桥接与音频采集；滑词翻译的 `⌘C` 兜底会跳过 1Password / `ConcealedType` / `TransientType` 等敏感剪贴板并确认原剪贴板可完整备份后才执行，读取后在不可打断窗口内原样恢复。 |
+| **本地桥与运行时边界** | `:9233` 扩展桥仅绑定回环 `127.0.0.1`，严格执行 RFC 9112 解析、端口绑定 `Host` 校验、单扩展 `Origin` 白名单、`32,000` 字符请求上限、字符加权令牌桶限流（含 `OPTIONS`）与单连接请求上限；该回环桥面向**单用户个人桌面环境**（跨站网页强隔离，详见 [SECURITY.md](SECURITY.md)）。本地控制套接字 `control.sock` 强制 `0700` 父目录、`0600` 原子发布与 `getpeereid()` 同 UID 校验；应用默认启用 **Hardened Runtime**（`--options runtime`）打包。 |
 
 ## 快速安装指南
 
@@ -86,6 +86,9 @@ ln -sf "$HOME/Applications/Global Translator.app/Contents/MacOS/global-translato
 1. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**。
 2. 点击 **加载已解压的扩展程序**，选择本仓库下的 `extension/` 目录即可启用整页翻译。
 3. 如需体验「无字幕外语视频实时转写叠中文」，请在菜单栏设置打开 **视频翻译**，并在本机安装 `whisper-cli` 与英语 `ggml-base.en.bin`（或 `ggml-tiny.en.bin`）权重至 `~/Library/Application Support/GlobalTranslator/whisper/`（或通过 `brew install whisper-cpp` 安装）。详细配置见 [视频翻译说明](docs/video-translate.md)。
+
+> [!NOTE]
+> **本地桥安全边界与上架说明**：`:9233` 回环扩展桥对任意跨站网页强隔离，面向**单用户个人 macOS 桌面环境**使用（详见 [SECURITY.md](SECURITY.md)）。仓库内 `extension/manifest.json` 固定了公钥 `"key"` 以维持本地加载扩展 ID 稳定；若需上架 Chrome Web Store，提交前请先移除 `manifest.json` 中的 `"key"` 字段并将 `ExtensionBridgeServer.allowedOrigin` 更新为商店分配的扩展 ID。
 
 ## 命令行与后台托管
 

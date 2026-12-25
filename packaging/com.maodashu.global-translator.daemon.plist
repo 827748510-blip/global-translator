@@ -4,17 +4,29 @@
   Optional launchd integration for Global Translator.
 
   Setup:
-    1. Replace every __HOME__ with your home directory. launchd does not expand "~".
-    2. cp packaging/com.maodashu.global-translator.daemon.plist \
+    1. Create the log directory with strict 0700 permissions before bootstrapping:
+         install -d -m 0700 ~/Library/Logs/GlobalTranslator
+    2. Replace every __HOME__ with your home directory. launchd does not expand "~".
+    3. cp packaging/com.maodashu.global-translator.daemon.plist \
           ~/Library/LaunchAgents/com.maodashu.global-translator.daemon.plist
-    3. launchctl bootstrap gui/$(id -u) \
+    4. launchctl bootstrap gui/$(id -u) \
           ~/Library/LaunchAgents/com.maodashu.global-translator.daemon.plist
-    4. launchctl print gui/$(id -u)/com.maodashu.global-translator.daemon
+    5. launchctl print gui/$(id -u)/com.maodashu.global-translator.daemon
 
-  Why "run --daemon-child" and not "start":
+  Why daemon-child mode instead of "start":
     Inside a launchd job, `start` runs the worker in the foreground on purpose.
     Forking a detached child would let the job exit immediately, which silently
     disables KeepAlive and leaves the job's exit code describing nothing.
+
+  Logs & permissions:
+    - Structured, redacted, auto-rotated runtime logs live in:
+        ~/Library/Logs/GlobalTranslator/runtime.log (0600, 1 MiB x 3 backups)
+    - CLI exit audit records live in:
+        ~/Library/Logs/GlobalTranslator/cli.log (0600, 1 MiB x 3 backups)
+    - StandardOutPath / StandardErrorPath (launchd.out / launchd.err) are
+      bootstrap/crash-only fallback channels supervised by launchd; they are not
+      rotated by RuntimeLogger. Umask is set to 63 (octal 0077) so files created
+      by launchd inherit 0600 permissions inside the 0700 log directory.
 
   Note: this template assumes Global Translator.app is installed in ~/Applications/
   (matching the README quick-start instructions). If you installed the app under
@@ -44,6 +56,8 @@
 	<integer>10</integer>
 	<key>ProcessType</key>
 	<string>Interactive</string>
+	<key>Umask</key>
+	<integer>63</integer>
 	<key>StandardOutPath</key>
 	<string>__HOME__/Library/Logs/GlobalTranslator/launchd.out</string>
 	<key>StandardErrorPath</key>

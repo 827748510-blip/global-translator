@@ -117,4 +117,69 @@ struct CLIExitAuditTests {
         let tightenedAttrs = try FileManager.default.attributesOfItem(atPath: auditURL.path)
         #expect((tightenedAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
     }
+
+    @Test
+    func auditRedactsSecretsAcrossAllFields() throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let secretRoot = home.appendingPathComponent("api_key=root-secret-val", isDirectory: true)
+        let paths = RuntimePaths(root: secretRoot)
+
+        CLIExitAudit.recordExit(
+            1,
+            arguments: ["status", "Bearer", "top-secret-bearer", "sk-1234567890abcdef"],
+            paths: paths,
+            environment: ["XPC_SERVICE_NAME": "job.token=secret-svc-val-password=abc"],
+            homeDirectory: home
+        )
+
+        let line = try #require(try readLines(home: home).first)
+        #expect(!line.contains("top-secret-bearer"))
+        #expect(!line.contains("sk-1234567890abcdef"))
+        #expect(!line.contains("root-secret-val"))
+        #expect(!line.contains("password=abc"))
+        #expect(line.contains("[REDACTED]"))
+    }
+
+    @Test
+    func auditRefusesSymlinkTargetAndRotatesWithMaxThreeBackups() throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let auditURL = CLIExitAudit.auditURL(homeDirectory: home)
+        let logDir = auditURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+
+        // Dangling symlink at cli.log must never be followed or created at target.
+        let outsideTarget = home.appendingPathComponent("outside-target.txt")
+        try FileManager.default.createSymbolicLink(at: auditURL, withDestinationURL: outsideTarget)
+        CLIExitAudit.recordExit(0, arguments: ["status"], homeDirectory: home)
+        #expect(!FileManager.default.fileExists(atPath: outsideTarget.path))
+        try FileManager.default.removeItem(at: auditURL)
+
+        // Rotation with small limit creates at most 3 backups, all with 0600 permissions.
+        for index in 0..<25 {
+            CLIExitAudit.recordExit(
+                Int32(index),
+                arguments: ["status", String(repeating: "x", count: 80)],
+                homeDirectory: home,
+                maximumBytes: 256,
+                backupCount: 3
+            )
+        }
+        let backup1 = auditURL.appendingPathExtension("1")
+        let backup2 = auditURL.appendingPathExtension("2")
+        let backup3 = auditURL.appendingPathExtension("3")
+        let backup4 = auditURL.appendingPathExtension("4")
+        #expect(FileManager.default.fileExists(atPath: auditURL.path))
+        #expect(FileManager.default.fileExists(atPath: backup1.path))
+        #expect(FileManager.default.fileExists(atPath: backup2.path))
+        #expect(FileManager.default.fileExists(atPath: backup3.path))
+        #expect(!FileManager.default.fileExists(atPath: backup4.path))
+        for file in [auditURL, backup1, backup2, backup3] {
+            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+            #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        }
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: logDir.path)
+        #expect((dirAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+    }
 }

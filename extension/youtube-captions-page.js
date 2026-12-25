@@ -128,6 +128,7 @@
 
   function emitLive() {
     if (!relay) return;
+    ensureDomObserver();
     const text = collectCaptionText(document);
     const video = primaryVideo();
     const time = video ? video.currentTime : 0;
@@ -219,6 +220,7 @@
     lastEmittedLiveText = "";
     lastEmittedLiveTime = -1;
     if (previous) lastTimedText = null;
+    if (relay) ensureDomObserver();
     post("navigate", { videoId });
   }
 
@@ -226,19 +228,37 @@
   wrapXHR();
 
   const domObserver = new MutationObserver(scheduleLive);
+  let observedTarget = null;
+  let observedIsFallback = false;
 
-  function startDomObserver() {
+  function ensureDomObserver() {
+    if (!relay) return;
     try {
-      const target = document.querySelector(".ytp-caption-window-container, .html5-video-player, ytd-player")
-        || document.body || document.documentElement;
+      const preferred = document.querySelector(".ytp-caption-window-container, .html5-video-player, ytd-player");
+      const disconnected = !observedTarget || observedTarget.isConnected === false;
+      const shouldUpgrade = observedIsFallback && Boolean(preferred);
+      if (!disconnected && !shouldUpgrade) return;
+      try { domObserver.disconnect(); } catch (_error) {}
+      const target = preferred || document.body || document.documentElement;
       if (target) {
+        observedTarget = target;
+        observedIsFallback = !preferred;
         domObserver.observe(target, { childList: true, subtree: true, characterData: true });
+      } else {
+        observedTarget = null;
+        observedIsFallback = false;
       }
     } catch (_error) {}
   }
 
+  function startDomObserver() {
+    ensureDomObserver();
+  }
+
   function stopDomObserver() {
     try { domObserver.disconnect(); } catch (_error) {}
+    observedTarget = null;
+    observedIsFallback = false;
   }
 
   window.addEventListener("message", (event) => {

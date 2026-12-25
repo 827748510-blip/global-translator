@@ -71,13 +71,31 @@ public final class RegionSelectionPanel: NSPanel {
 
 private final class AnnotationDrawingView: NSView {
     var annotationsInLocal: [ScreenshotAnnotationItem] = [] {
-        didSet { needsDisplay = true }
-    }
-    var draftAnnotationInLocal: ScreenshotAnnotationItem? {
-        didSet { needsDisplay = true }
+        didSet {
+            guard oldValue != annotationsInLocal else { return }
+            needsDisplay = true
+        }
     }
     var editingTextItemID: UUID? {
-        didSet { needsDisplay = true }
+        didSet {
+            guard oldValue != editingTextItemID else { return }
+            needsDisplay = true
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.shadowColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        layer?.shadowOpacity = 0.35
+        layer?.shadowRadius = 2.0
+        layer?.shadowOffset = CGSize(width: 0, height: -1)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
     }
 
     override var isFlipped: Bool { false }
@@ -92,14 +110,106 @@ private final class AnnotationDrawingView: NSView {
             annotations: annotationsInLocal,
             in: context,
             containerWidth: bounds.width,
-            editingTextItemID: editingTextItemID
+            editingTextItemID: editingTextItemID,
+            shadowEnabled: false
         )
-        if let draft = draftAnnotationInLocal {
-            ScreenshotAnnotationRenderer.draw(
-                item: draft,
-                in: context,
-                containerWidth: bounds.width
-            )
+    }
+}
+
+private final class DraftAnnotationView: NSView {
+    private let shapeLayer = CAShapeLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        shapeLayer.actions = [
+            "path": NSNull(),
+            "strokeColor": NSNull(),
+            "fillColor": NSNull(),
+            "lineWidth": NSNull(),
+            "hidden": NSNull(),
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "shadowPath": NSNull()
+        ]
+        shapeLayer.lineJoin = .round
+        shapeLayer.shadowColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        shapeLayer.shadowOpacity = 0.35
+        shapeLayer.shadowRadius = 2.0
+        shapeLayer.shadowOffset = CGSize(width: 0, height: -1)
+        shapeLayer.isHidden = true
+        layer?.addSublayer(shapeLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var isFlipped: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shapeLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func update(draft: ScreenshotAnnotationItem?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard let draft else {
+            shapeLayer.isHidden = true
+            shapeLayer.path = nil
+            shapeLayer.shadowPath = nil
+            return
+        }
+        let cgColor = ScreenshotAnnotationRenderer.cgColor(for: draft.color)
+        switch draft.kind {
+        case .rectangle(let rect, let lineWidth):
+            let normalized = rect.standardized
+            guard normalized.width >= 1, normalized.height >= 1 else {
+                shapeLayer.isHidden = true
+                shapeLayer.path = nil
+                shapeLayer.shadowPath = nil
+                return
+            }
+            let path = CGPath(roundedRect: normalized, cornerWidth: 3, cornerHeight: 3, transform: nil)
+            shapeLayer.frame = bounds
+            shapeLayer.path = path
+            shapeLayer.fillColor = nil
+            shapeLayer.strokeColor = cgColor
+            shapeLayer.lineWidth = lineWidth
+            shapeLayer.shadowPath = nil
+            shapeLayer.isHidden = false
+
+        case .arrow(let start, let end, let lineWidth):
+            guard let path = ScreenshotAnnotationRenderer.arrowPath(from: start, to: end, lineWidth: lineWidth) else {
+                shapeLayer.isHidden = true
+                shapeLayer.path = nil
+                shapeLayer.shadowPath = nil
+                return
+            }
+            shapeLayer.frame = bounds
+            shapeLayer.path = path
+            shapeLayer.fillColor = cgColor
+            shapeLayer.strokeColor = nil
+            shapeLayer.lineWidth = 0
+            shapeLayer.shadowPath = path
+            shapeLayer.isHidden = false
+
+        case .text:
+            shapeLayer.isHidden = true
+            shapeLayer.path = nil
+            shapeLayer.shadowPath = nil
         }
     }
 }
@@ -162,7 +272,7 @@ private final class InlineAnnotationEditorBox {
     let containerView: NSView
     let textView: InlineAnnotationTextView
     let editingExistingID: UUID?
-    let color: ScreenshotAnnotationColor
+    var color: ScreenshotAnnotationColor
     let fontSize: CGFloat
     var topLeftInScreen: CGPoint
     private let selectionRectProvider: () -> CGRect
@@ -254,12 +364,35 @@ private final class InlineAnnotationEditorBox {
         topLeftInScreen = window.convertToScreen(CGRect(x: clampedX, y: originY + contentHeight, width: 0, height: 0)).origin
     }
 
+    func updateColor(_ newColor: ScreenshotAnnotationColor) {
+        guard color != newColor else { return }
+        color = newColor
+        let cgColor = ScreenshotAnnotationRenderer.cgColor(for: newColor)
+        let nsColor = ScreenshotAnnotationRenderer.nsColor(for: newColor)
+        containerView.layer?.borderColor = cgColor.copy(alpha: 0.88) ?? cgColor
+        textView.textColor = nsColor
+        textView.insertionPointColor = nsColor
+        var attributes = textView.typingAttributes
+        attributes[.foregroundColor] = nsColor
+        textView.typingAttributes = attributes
+        if let storage = textView.textStorage, storage.length > 0 {
+            storage.addAttribute(.foregroundColor, value: nsColor, range: NSRange(location: 0, length: storage.length))
+        }
+    }
+
     func removeFromSuperview() {
         containerView.removeFromSuperview()
     }
 }
 
 final class RegionSelectionCanvas: NSView {
+    private static var badgeFont: NSFont {
+        NSFont.monospacedDigitSystemFont(
+            ofSize: NSFont.preferredFont(forTextStyle: .caption1).pointSize,
+            weight: .medium
+        )
+    }
+
     private let backdropLayer = CALayer()
     private let dimLayer = CAShapeLayer()
     private let outerBorderLayer = CAShapeLayer()
@@ -269,12 +402,19 @@ final class RegionSelectionCanvas: NSView {
     private let badgeTextLayer = CATextLayer()
     private var handleLayers: [CALayer] = []
     private let annotationView = AnnotationDrawingView(frame: .zero)
+    private let draftAnnotationView = DraftAnnotationView(frame: .zero)
 
     private var lastRenderedSelectionInLocal: CGRect?
     private var lastRenderedHoverInLocal: CGRect?
     private var lastRenderedEditingMode: Bool = false
     private var lastRenderedToolbarFrame: CGRect?
     private var lastRenderedBounds: CGRect = .zero
+    private var lastSyncedAnnotations: [ScreenshotAnnotationItem] = []
+    private var lastSyncedSelectionOrigin: CGPoint?
+    private var lastSyncedSelectionSize: CGSize = .zero
+    private var lastBadgeText: String = ""
+    private var lastBadgeTextSize: CGSize = .zero
+    private var lastBadgeFontSize: CGFloat = 0
 
     var frozenBackdropScale: CGFloat = 2
     var frozenBackdropImage: CGImage? {
@@ -319,11 +459,17 @@ final class RegionSelectionCanvas: NSView {
     }
 
     var annotationsInScreen: [ScreenshotAnnotationItem] = [] {
-        didSet { syncAnnotationsView() }
+        didSet {
+            guard oldValue != annotationsInScreen else { return }
+            syncAnnotationsView()
+        }
     }
 
     var draftAnnotationInScreen: ScreenshotAnnotationItem? {
-        didSet { syncAnnotationsView() }
+        didSet {
+            guard oldValue != draftAnnotationInScreen else { return }
+            syncDraftLayer()
+        }
     }
 
     var editingTextItemID: UUID? {
@@ -383,11 +529,14 @@ final class RegionSelectionCanvas: NSView {
         }
 
         badgeBackgroundLayer.cornerRadius = 4
-        badgeBackgroundLayer.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+        badgeBackgroundLayer.backgroundColor = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            ? NSColor.black.cgColor
+            : NSColor.black.withAlphaComponent(0.72).cgColor
         badgeBackgroundLayer.isHidden = true
 
-        badgeTextLayer.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        badgeTextLayer.fontSize = 11
+        let initialBadgeFont = Self.badgeFont
+        badgeTextLayer.font = initialBadgeFont
+        badgeTextLayer.fontSize = initialBadgeFont.pointSize
         badgeTextLayer.foregroundColor = NSColor.white.cgColor
         badgeTextLayer.alignmentMode = .center
         badgeTextLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
@@ -396,6 +545,8 @@ final class RegionSelectionCanvas: NSView {
 
         annotationView.isHidden = true
         addSubview(annotationView)
+        draftAnnotationView.isHidden = true
+        addSubview(draftAnnotationView)
     }
 
     @available(*, unavailable)
@@ -411,12 +562,14 @@ final class RegionSelectionCanvas: NSView {
         badgeTextLayer.contentsScale = scale
         updateLayers()
         syncAnnotationsView()
+        syncDraftLayer()
     }
 
     override func layout() {
         super.layout()
         updateLayers()
         syncAnnotationsView()
+        syncDraftLayer()
     }
 
     private func localRect(for screenRect: CGRect?) -> CGRect {
@@ -429,16 +582,49 @@ final class RegionSelectionCanvas: NSView {
     private func syncAnnotationsView() {
         let localSelection = localRect(for: selectionRectInScreen)
         guard localSelection.width > 0, localSelection.height > 0 else {
-            annotationView.isHidden = true
-            annotationView.annotationsInLocal = []
-            annotationView.draftAnnotationInLocal = nil
+            if !annotationView.isHidden { annotationView.isHidden = true }
+            if !annotationView.annotationsInLocal.isEmpty {
+                annotationView.annotationsInLocal = []
+            }
+            lastSyncedAnnotations = []
+            lastSyncedSelectionOrigin = nil
+            lastSyncedSelectionSize = .zero
+            if !draftAnnotationView.isHidden {
+                draftAnnotationView.isHidden = true
+                draftAnnotationView.update(draft: nil)
+            }
             return
         }
-        annotationView.isHidden = false
-        annotationView.frame = localSelection
+        if annotationView.isHidden { annotationView.isHidden = false }
+        if annotationView.frame != localSelection {
+            annotationView.frame = localSelection
+        }
+        if lastSyncedAnnotations != annotationsInScreen
+            || lastSyncedSelectionOrigin != selectionRectInScreen.origin
+            || lastSyncedSelectionSize != selectionRectInScreen.size {
+            let offset = CGPoint(x: -selectionRectInScreen.minX, y: -selectionRectInScreen.minY)
+            annotationView.annotationsInLocal = annotationsInScreen.map { $0.translated(by: offset) }
+            lastSyncedAnnotations = annotationsInScreen
+            lastSyncedSelectionOrigin = selectionRectInScreen.origin
+            lastSyncedSelectionSize = selectionRectInScreen.size
+        }
+    }
+
+    private func syncDraftLayer() {
+        let localSelection = localRect(for: selectionRectInScreen)
+        guard localSelection.width > 0, localSelection.height > 0, let draft = draftAnnotationInScreen else {
+            if !draftAnnotationView.isHidden {
+                draftAnnotationView.isHidden = true
+            }
+            draftAnnotationView.update(draft: nil)
+            return
+        }
+        if draftAnnotationView.isHidden { draftAnnotationView.isHidden = false }
+        if draftAnnotationView.frame != localSelection {
+            draftAnnotationView.frame = localSelection
+        }
         let offset = CGPoint(x: -selectionRectInScreen.minX, y: -selectionRectInScreen.minY)
-        annotationView.annotationsInLocal = annotationsInScreen.map { $0.translated(by: offset) }
-        annotationView.draftAnnotationInLocal = draftAnnotationInScreen?.translated(by: offset)
+        draftAnnotationView.update(draft: draft.translated(by: offset))
     }
 
     private func updateLayers() {
@@ -535,13 +721,25 @@ final class RegionSelectionCanvas: NSView {
             return
         }
         let text = "\(width) × \(height)"
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        ]
-        let textSize = (text as NSString).size(withAttributes: attributes)
+        let font = Self.badgeFont
+        let textSize: CGSize
+        if lastBadgeText == text && lastBadgeFontSize == font.pointSize {
+            textSize = lastBadgeTextSize
+        } else {
+            badgeTextLayer.font = font
+            badgeTextLayer.fontSize = font.pointSize
+            let measured = (text as NSString).size(withAttributes: [.font: font])
+            textSize = CGSize(width: ceil(measured.width), height: ceil(measured.height))
+            lastBadgeText = text
+            lastBadgeTextSize = textSize
+            lastBadgeFontSize = font.pointSize
+        }
+        badgeBackgroundLayer.backgroundColor = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            ? NSColor.black.cgColor
+            : NSColor.black.withAlphaComponent(0.72).cgColor
         let padX: CGFloat = 6
         let padY: CGFloat = 3
-        let badgeSize = CGSize(width: ceil(textSize.width) + padX * 2, height: ceil(textSize.height) + padY * 2)
+        let badgeSize = CGSize(width: textSize.width + padX * 2, height: textSize.height + padY * 2)
         let badgeOrigin = ScreenshotBadgePlacement.origin(
             for: local,
             badgeSize: badgeSize,
@@ -549,7 +747,7 @@ final class RegionSelectionCanvas: NSView {
             in: bounds
         )
         badgeBackgroundLayer.frame = CGRect(origin: badgeOrigin, size: badgeSize)
-        badgeTextLayer.frame = CGRect(x: padX, y: padY, width: ceil(textSize.width), height: ceil(textSize.height))
+        badgeTextLayer.frame = CGRect(x: padX, y: padY, width: textSize.width, height: textSize.height)
         badgeTextLayer.string = text
         badgeBackgroundLayer.isHidden = false
     }
@@ -573,6 +771,27 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         case movingText(itemID: UUID, initialTopLeft: CGPoint, startPoint: CGPoint)
     }
 
+    private enum PointerOwner: Equatable {
+        case none
+        case hint
+        case toolbar
+        case colorPalette
+        case textEditor
+        case canvas
+    }
+
+    private enum EditingCursorKind: Equatable {
+        case arrow
+        case iBeam
+        case openHand
+        case closedHand
+        case crosshair
+        case resizeLR
+        case resizeUD
+        case resizeNWSE
+        case resizeNESW
+    }
+
     private static let windowClickTolerance: CGFloat = 6
 
     private var panels: [RegionSelectionPanel] = []
@@ -584,6 +803,10 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
     private var phase: OverlayPhase = .idle
     private var drag = ScreenshotRegionDrag()
     private var dragInteraction: DragInteraction = .none
+    private var pointerOwner: PointerOwner = .none
+    private var lastAppliedCursorKind: EditingCursorKind?
+    private var pendingLiveDragLocation: CGPoint?
+    private var liveDragFlushScheduled = false
     private var activeScreenFrame: CGRect?
     private var windowCandidates: [ScreenshotWindowCandidate] = []
     private var hoveredWindowRect: CGRect?
@@ -595,6 +818,9 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
     private let hintState = RegionSelectionHintState()
     private let toolbarState = ScreenshotAnnotationToolbarState()
     private var toolbarHostingView: NSHostingView<ScreenshotAnnotationToolbarView>?
+    private var colorPaletteHostingView: NSHostingView<ScreenshotAnnotationColorPaletteView>?
+    private var cachedToolbarSize: CGSize = .zero
+    private var cachedColorPaletteSize: CGSize = .zero
     private var activeTextEditor: InlineAnnotationEditorBox?
     private var didActivateForTextEditing = false
     private var previousFrontmostApplication: NSRunningApplication?
@@ -676,6 +902,69 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         annotations.count
     }
 
+    public var toolbarFrameForTesting: CGRect? {
+        toolbarHostingView?.frame
+    }
+
+    public var toolbarFittingSizeForTesting: CGSize? {
+        toolbarHostingView?.fittingSize
+    }
+
+    public var colorPaletteFrameForTesting: CGRect? {
+        colorPaletteHostingView?.frame
+    }
+
+    public var isColorPaletteVisibleForTesting: Bool {
+        guard let palette = colorPaletteHostingView else { return false }
+        return !palette.isHidden
+    }
+
+    public var hintFrameInScreenForTesting: CGRect? {
+        for (index, hint) in hintViews.enumerated() where !hint.isHidden {
+            if index < canvases.count {
+                canvases[index].layoutSubtreeIfNeeded()
+            }
+            guard let window = hint.window else { continue }
+            return window.convertToScreen(hint.convert(hint.bounds, to: nil))
+        }
+        return nil
+    }
+
+    public var activeTextEditorIDForTesting: ObjectIdentifier? {
+        activeTextEditor.map { ObjectIdentifier($0.textView) }
+    }
+
+    public var activeTextEditorTextForTesting: String? {
+        activeTextEditor?.textView.string
+    }
+
+    public var activeTextEditorColorForTesting: ScreenshotAnnotationColor? {
+        activeTextEditor?.color
+    }
+
+    public func beginInlineTextEditorForTesting(_ initialText: String, at screenPoint: CGPoint) {
+        guard case .editing = phase else { return }
+        openInlineTextEditor(at: screenPoint, initialText: initialText)
+    }
+
+    /// Test seam simulating the local NSEvent monitor pointer-capture routing.
+    /// Returns true if the event passes through to AppKit/SwiftUI controls.
+    public func routeLocalPointerForTesting(
+        _ pointerPhase: SelectionPointerPhase,
+        at location: CGPoint,
+        clickCount: Int = 1
+    ) -> Bool {
+        let shouldPassThrough = routeLocalMouseEvent(pointerPhase, atScreenLocation: location)
+        if !shouldPassThrough {
+            handlePointer(pointerPhase, at: location, clickCount: clickCount)
+        }
+        return shouldPassThrough
+    }
+
+    public func annotationItemsForTesting() -> [ScreenshotAnnotationItem] {
+        annotations
+    }
+
     public func selectToolForTesting(_ tool: ScreenshotAnnotationTool) {
         selectTool(tool)
     }
@@ -711,6 +1000,10 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
     public func redoAnnotationForTesting() {
         redoLastAnnotation()
     }
+
+    var canRedoForTesting: Bool { toolbarState.canRedo }
+    var hasToolbarRedoActionForTesting: Bool { toolbarHostingView?.rootView.onRedo != nil }
+    func triggerToolbarRedoForTesting() { toolbarHostingView?.rootView.onRedo?() }
 
     public func clearAnnotationsForTesting() {
         clearAnnotations()
@@ -833,7 +1126,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
             guard let self else { return }
             assert(Thread.isMainThread)
             MainActor.assumeIsolated {
-                self.handlePointer(phase, at: location, clickCount: clickCount)
+                self.dispatchLivePointer(phase, at: location, clickCount: clickCount)
             }
         }) {
             monitors.append(globalMouse)
@@ -846,13 +1139,13 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
             guard let self else { return event }
             assert(Thread.isMainThread)
             let shouldPassThrough = MainActor.assumeIsolated { () -> Bool in
-                self.shouldPassMouseEventThrough(event, atScreenLocation: location)
+                self.routeLocalMouseEvent(phase, atScreenLocation: location)
             }
             if shouldPassThrough {
                 return event
             }
             MainActor.assumeIsolated {
-                self.handlePointer(phase, at: location, clickCount: clickCount)
+                self.dispatchLivePointer(phase, at: location, clickCount: clickCount)
             }
             return nil
         }) {
@@ -941,33 +1234,85 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         eventMonitors = monitors
     }
 
-    private func shouldPassMouseEventThrough(_ event: NSEvent, atScreenLocation location: CGPoint) -> Bool {
-        if case .picking = phase {
-            for hint in hintViews where !hint.isHidden {
-                guard let window = hint.window else { continue }
-                let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
-                let pointInHint = hint.convert(local, from: nil)
-                if hint.bounds.contains(pointInHint) {
-                    return true
-                }
+    private func routeLocalMouseEvent(_ pointerPhase: SelectionPointerPhase, atScreenLocation location: CGPoint) -> Bool {
+        switch pointerPhase {
+        case .down:
+            let owner = hitTestPointerOwner(atScreenLocation: location)
+            pointerOwner = owner
+            return owner != .canvas
+        case .dragged:
+            if pointerOwner == .none {
+                let owner = hitTestPointerOwner(atScreenLocation: location)
+                return owner != .canvas
             }
-            return false
+            return pointerOwner != .canvas
+        case .up:
+            let owner = pointerOwner == .none
+                ? hitTestPointerOwner(atScreenLocation: location)
+                : pointerOwner
+            pointerOwner = .none
+            return owner != .canvas
         }
-        if let toolbar = toolbarHostingView, let window = toolbar.window {
+    }
+
+    private func hitTestPointerOwner(atScreenLocation location: CGPoint) -> PointerOwner {
+        for hint in hintViews where !hint.isHidden {
+            guard let window = hint.window else { continue }
             let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
-            let pointInToolbar = toolbar.convert(local, from: nil)
-            if toolbar.bounds.contains(pointInToolbar) {
-                return true
+            if hint.bounds.contains(hint.convert(local, from: nil)) {
+                return .hint
+            }
+        }
+        if case .picking = phase {
+            return .canvas
+        }
+        if let palette = colorPaletteHostingView, !palette.isHidden, let window = palette.window {
+            let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
+            if palette.bounds.contains(palette.convert(local, from: nil)) {
+                return .colorPalette
+            }
+        }
+        if let toolbar = toolbarHostingView, !toolbar.isHidden, let window = toolbar.window {
+            let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
+            if toolbar.bounds.contains(toolbar.convert(local, from: nil)) {
+                return .toolbar
             }
         }
         if let editor = activeTextEditor, let window = editor.containerView.window {
             let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
-            let pointInEditor = editor.containerView.convert(local, from: nil)
-            if editor.containerView.bounds.contains(pointInEditor) {
-                return true
+            if editor.containerView.bounds.contains(editor.containerView.convert(local, from: nil)) {
+                return .textEditor
             }
         }
-        return false
+        return .canvas
+    }
+
+    private func dispatchLivePointer(_ pointerPhase: SelectionPointerPhase, at location: CGPoint, clickCount: Int) {
+        switch pointerPhase {
+        case .down:
+            pendingLiveDragLocation = nil
+            liveDragFlushScheduled = false
+            handlePointer(.down, at: location, clickCount: clickCount)
+        case .dragged:
+            pendingLiveDragLocation = location
+            guard !liveDragFlushScheduled else { return }
+            liveDragFlushScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.flushPendingLiveDrag()
+                }
+            }
+        case .up:
+            flushPendingLiveDrag()
+            handlePointer(.up, at: location, clickCount: clickCount)
+        }
+    }
+
+    private func flushPendingLiveDrag() {
+        liveDragFlushScheduled = false
+        guard let location = pendingLiveDragLocation else { return }
+        pendingLiveDragLocation = nil
+        handlePointer(.dragged, at: location, clickCount: 1)
     }
 
     private func handleMouseMoved(at location: CGPoint) {
@@ -1088,19 +1433,11 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                         )
                     }
                 case .rectangle:
-                    if clickCount >= 2 {
-                        dragInteraction = .pendingDoubleClickCopy
-                    } else {
-                        let clamped = clampPoint(location, to: selectionRect)
-                        dragInteraction = .drawingRect(origin: clamped)
-                    }
+                    let clamped = clampPoint(location, to: selectionRect)
+                    dragInteraction = .drawingRect(origin: clamped)
                 case .arrow:
-                    if clickCount >= 2 {
-                        dragInteraction = .pendingDoubleClickCopy
-                    } else {
-                        let clamped = clampPoint(location, to: selectionRect)
-                        dragInteraction = .drawingArrow(start: clamped)
-                    }
+                    let clamped = clampPoint(location, to: selectionRect)
+                    dragInteraction = .drawingArrow(start: clamped)
                 case .text:
                     if let hitItem = hitTestTextAnnotationItem(at: location) {
                         if clickCount >= 2 {
@@ -1124,16 +1461,31 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                 break
             case .resizing(let handle, let initialRect, let startPoint):
                 let bounds = activeScreenFrame ?? selectionRect
+                let previousRect = selectionRect
                 let delta = CGSize(width: location.x - startPoint.x, height: location.y - startPoint.y)
-                selectionRect = ScreenshotSelectionResizer.resized(
+                let newRect = ScreenshotSelectionResizer.resized(
                     from: initialRect,
                     handle: handle,
                     delta: delta,
                     bounds: bounds,
                     minSize: max(ScreenshotTranslateSupport.minRegionSize, 16)
                 )
+                selectionRect = newRect
                 if handle == .move {
-                    NSCursor.closedHand.set()
+                    let appliedDelta = CGPoint(
+                        x: newRect.minX - previousRect.minX,
+                        y: newRect.minY - previousRect.minY
+                    )
+                    if appliedDelta.x != 0 || appliedDelta.y != 0 {
+                        annotations = annotations.map { $0.translated(by: appliedDelta) }
+                        if let editor = activeTextEditor {
+                            editor.topLeftInScreen = CGPoint(
+                                x: editor.topLeftInScreen.x + appliedDelta.x,
+                                y: editor.topLeftInScreen.y + appliedDelta.y
+                            )
+                        }
+                    }
+                    applyEditingCursor(.closedHand)
                 }
                 syncToolbarAndCanvases()
                 repositionToolbar()
@@ -1152,7 +1504,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                     kind: .rectangle(rect: rect, lineWidth: ScreenshotAnnotationRenderer.defaultLineWidth),
                     color: toolbarState.activeColor
                 )
-                syncToolbarAndCanvases()
+                syncDraftAnnotationOnly()
 
             case .drawingArrow(let start):
                 let current = clampPoint(location, to: selectionRect)
@@ -1164,7 +1516,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                     ),
                     color: toolbarState.activeColor
                 )
-                syncToolbarAndCanvases()
+                syncDraftAnnotationOnly()
 
             case .movingText(let itemID, let initialTopLeft, let startPoint):
                 let dx = location.x - startPoint.x
@@ -1180,7 +1532,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                         kind: .text(topLeft: candidateTopLeft, text: text, fontSize: fontSize),
                         color: annotations[index].color
                     )
-                    NSCursor.closedHand.set()
+                    applyEditingCursor(.closedHand)
                     syncToolbarAndCanvases()
                 }
             }
@@ -1242,13 +1594,15 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
     private func mountToolbar(onScreenIndex screenIndex: Int) {
         toolbarHostingView?.removeFromSuperview()
         toolbarHostingView = nil
+        colorPaletteHostingView?.removeFromSuperview()
+        colorPaletteHostingView = nil
         guard screenIndex < canvases.count else { return }
         let canvas = canvases[screenIndex]
         let view = ScreenshotAnnotationToolbarView(
             state: toolbarState,
             onSelectTool: { [weak self] tool in self?.selectTool(tool) },
-            onSelectColor: { [weak self] color in self?.selectColor(color) },
             onUndo: { [weak self] in self?.undoLastAnnotation() },
+            onRedo: { [weak self] in self?.redoLastAnnotation() },
             onClear: { [weak self] in self?.clearAnnotations() },
             onCancel: { [weak self] in self?.finish(.cancelled) },
             onSave: { [weak self] in self?.confirmSelection(action: .saveImage) },
@@ -1257,9 +1611,23 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
             onTranslate: { [weak self] in self?.confirmSelection(action: .translate) }
         )
         let hosting = NSHostingView(rootView: view)
-        hosting.frame = CGRect(origin: .zero, size: hosting.fittingSize)
+        hosting.layoutSubtreeIfNeeded()
+        cachedToolbarSize = hosting.fittingSize
+        hosting.frame = CGRect(origin: .zero, size: cachedToolbarSize)
         canvas.addSubview(hosting)
         toolbarHostingView = hosting
+
+        let paletteView = ScreenshotAnnotationColorPaletteView(
+            state: toolbarState,
+            onSelectColor: { [weak self] color in self?.selectColor(color) }
+        )
+        let paletteHosting = NSHostingView(rootView: paletteView)
+        paletteHosting.layoutSubtreeIfNeeded()
+        cachedColorPaletteSize = paletteHosting.fittingSize
+        paletteHosting.frame = CGRect(origin: .zero, size: cachedColorPaletteSize)
+        paletteHosting.isHidden = !toolbarState.showsColorPalette
+        canvas.addSubview(paletteHosting)
+        colorPaletteHostingView = paletteHosting
     }
 
     private func repositionToolbar() {
@@ -1271,15 +1639,57 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         let canvas = canvases[screenIndex]
         guard let window = canvas.window else { return }
         let localSelection = window.convertFromScreen(selectionRect)
-        let size = hosting.fittingSize
+        let size = cachedToolbarSize.width > 0 ? cachedToolbarSize : hosting.fittingSize
+        if cachedToolbarSize.width <= 0 {
+            cachedToolbarSize = size
+        }
         let origin = ScreenshotToolbarPlacement.origin(
             for: localSelection,
             toolbarSize: size,
             in: canvas.bounds
         )
         let frame = CGRect(origin: origin, size: size)
-        hosting.frame = frame
+        if hosting.frame != frame {
+            hosting.frame = frame
+        }
         canvas.toolbarFrameInLocal = frame
+        repositionColorPalette(toolbarFrame: frame, localSelection: localSelection, in: canvas.bounds)
+    }
+
+    private func repositionColorPalette(
+        toolbarFrame: CGRect? = nil,
+        localSelection: CGRect? = nil,
+        in containerBounds: CGRect? = nil
+    ) {
+        guard case .editing(let screenIndex) = phase,
+              screenIndex < canvases.count,
+              let palette = colorPaletteHostingView else {
+            return
+        }
+        let shouldShow = toolbarState.showsColorPalette
+        if palette.isHidden == shouldShow {
+            palette.isHidden = !shouldShow
+        }
+        guard shouldShow, let toolbar = toolbarHostingView else { return }
+        let canvas = canvases[screenIndex]
+        guard let window = canvas.window else { return }
+        let resolvedToolbarFrame = toolbarFrame ?? toolbar.frame
+        let resolvedSelection = localSelection ?? window.convertFromScreen(selectionRect)
+        let resolvedBounds = containerBounds ?? canvas.bounds
+        let size = cachedColorPaletteSize.width > 0 ? cachedColorPaletteSize : palette.fittingSize
+        if cachedColorPaletteSize.width <= 0 {
+            cachedColorPaletteSize = size
+        }
+        let origin = ScreenshotColorPalettePlacement.origin(
+            forToolbarFrame: resolvedToolbarFrame,
+            paletteSize: size,
+            selectionRect: resolvedSelection,
+            in: resolvedBounds
+        )
+        let frame = CGRect(origin: origin, size: size)
+        if palette.frame != frame {
+            palette.frame = frame
+        }
     }
 
     private func selectTool(_ tool: ScreenshotAnnotationTool) {
@@ -1287,23 +1697,13 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
             commitActiveTextEditor()
         }
         toolbarState.activeTool = tool
-        repositionToolbar()
+        repositionColorPalette()
     }
 
     private func selectColor(_ color: ScreenshotAnnotationColor) {
         toolbarState.activeColor = color
         if let editor = activeTextEditor {
-            let currentText = editor.textView.string
-            let anchor = editor.topLeftInScreen
-            let existingID = editor.editingExistingID
-            editor.removeFromSuperview()
-            activeTextEditor = nil
-            openInlineTextEditor(
-                at: anchor,
-                initialText: currentText,
-                existingID: existingID,
-                color: color
-            )
+            editor.updateColor(color)
         }
     }
 
@@ -1375,7 +1775,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         activeTextEditor = box
         canvas.editingTextItemID = existingID
         toolbarState.isEditingText = true
-        repositionToolbar()
+        repositionColorPalette()
         panel.makeFirstResponder(box.textView)
         box.textView.setSelectedRange(NSRange(location: (box.textView.string as NSString).length, length: 0))
     }
@@ -1428,7 +1828,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
             )
         }
         syncToolbarAndCanvases()
-        repositionToolbar()
+        repositionColorPalette()
     }
 
     private func discardActiveTextEditor() {
@@ -1439,7 +1839,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         for canvas in canvases {
             canvas.editingTextItemID = nil
         }
-        repositionToolbar()
+        repositionColorPalette()
     }
 
     private func hitTestTextAnnotation(at screenPoint: CGPoint) -> UUID? {
@@ -1567,8 +1967,10 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
     // MARK: - Helpers & Sync
 
     private func resolvedScreenFrames() -> [CGRect] {
-        let screens = screensProvider().map(\.frame)
-        return screens.isEmpty ? cachedScreenFrames : screens
+        if !cachedScreenFrames.isEmpty {
+            return cachedScreenFrames
+        }
+        return screensProvider().map(\.frame)
     }
 
     private func resolveWindowCandidate(at location: CGPoint, screenFrame: CGRect?) -> CGRect? {
@@ -1608,47 +2010,87 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         return handle
     }
 
+    private func applyEditingCursor(_ kind: EditingCursorKind) {
+        guard lastAppliedCursorKind != kind else { return }
+        lastAppliedCursorKind = kind
+        switch kind {
+        case .arrow:
+            NSCursor.arrow.set()
+        case .iBeam:
+            NSCursor.iBeam.set()
+        case .openHand:
+            NSCursor.openHand.set()
+        case .closedHand:
+            NSCursor.closedHand.set()
+        case .crosshair:
+            NSCursor.crosshair.set()
+        case .resizeLR:
+            NSCursor.resizeLeftRight.set()
+        case .resizeUD:
+            NSCursor.resizeUpDown.set()
+        case .resizeNWSE:
+            NSCursor.frameResize(position: .topLeft, directions: .all).set()
+        case .resizeNESW:
+            NSCursor.frameResize(position: .topRight, directions: .all).set()
+        }
+    }
+
     private func updateCursorForEditing(at location: CGPoint) {
+        for hint in hintViews where !hint.isHidden {
+            guard let window = hint.window else { continue }
+            let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
+            if hint.bounds.contains(hint.convert(local, from: nil)) {
+                applyEditingCursor(.arrow)
+                return
+            }
+        }
+        if let palette = colorPaletteHostingView, !palette.isHidden, let window = palette.window {
+            let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
+            if palette.bounds.contains(palette.convert(local, from: nil)) {
+                applyEditingCursor(.arrow)
+                return
+            }
+        }
         if let toolbar = toolbarHostingView, let window = toolbar.window {
             let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
             if toolbar.bounds.contains(toolbar.convert(local, from: nil)) {
-                NSCursor.arrow.set()
+                applyEditingCursor(.arrow)
                 return
             }
         }
         if let editor = activeTextEditor, let window = editor.containerView.window {
             let local = window.convertFromScreen(CGRect(origin: location, size: .zero)).origin
             if editor.containerView.bounds.contains(editor.containerView.convert(local, from: nil)) {
-                NSCursor.iBeam.set()
+                applyEditingCursor(.iBeam)
                 return
             }
         }
         if let handle = activeResizeHandle(at: location, allowMove: false) {
             switch handle {
             case .left, .right:
-                NSCursor.resizeLeftRight.set()
+                applyEditingCursor(.resizeLR)
             case .top, .bottom:
-                NSCursor.resizeUpDown.set()
+                applyEditingCursor(.resizeUD)
             case .topLeft, .bottomRight:
-                NSCursor.frameResize(position: .topLeft, directions: .all).set()
+                applyEditingCursor(.resizeNWSE)
             case .topRight, .bottomLeft:
-                NSCursor.frameResize(position: .topRight, directions: .all).set()
+                applyEditingCursor(.resizeNESW)
             case .move:
-                NSCursor.openHand.set()
+                applyEditingCursor(.openHand)
             }
             return
         }
         if selectionRect.contains(location) {
             switch toolbarState.activeTool {
             case .none:
-                NSCursor.openHand.set()
+                applyEditingCursor(.openHand)
             case .rectangle, .arrow:
-                NSCursor.crosshair.set()
+                applyEditingCursor(.crosshair)
             case .text:
-                NSCursor.iBeam.set()
+                applyEditingCursor(.iBeam)
             }
         } else {
-            NSCursor.arrow.set()
+            applyEditingCursor(.arrow)
         }
     }
 
@@ -1702,10 +2144,27 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         }
     }
 
+    private func syncDraftAnnotationOnly() {
+        for (index, canvas) in canvases.enumerated() {
+            let screenFrame = panels[index].frame
+            let isTargetScreen = screenFrame.intersects(selectionRect)
+            canvas.draftAnnotationInScreen = isTargetScreen ? draftAnnotation : nil
+        }
+    }
+
     private func syncToolbarAndCanvases() {
-        toolbarState.canUndo = !annotations.isEmpty
-        toolbarState.canRedo = !redoStack.isEmpty
-        toolbarState.annotationCount = annotations.count
+        let canUndo = !annotations.isEmpty
+        let canRedo = !redoStack.isEmpty
+        let count = annotations.count
+        if toolbarState.canUndo != canUndo {
+            toolbarState.canUndo = canUndo
+        }
+        if toolbarState.canRedo != canRedo {
+            toolbarState.canRedo = canRedo
+        }
+        if toolbarState.annotationCount != count {
+            toolbarState.annotationCount = count
+        }
         for (index, canvas) in canvases.enumerated() {
             let screenFrame = panels[index].frame
             let isTargetScreen = screenFrame.intersects(selectionRect)
@@ -1739,8 +2198,16 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
         discardActiveTextEditor()
         toolbarHostingView?.removeFromSuperview()
         toolbarHostingView = nil
+        colorPaletteHostingView?.removeFromSuperview()
+        colorPaletteHostingView = nil
+        cachedToolbarSize = .zero
+        cachedColorPaletteSize = .zero
         drag.cancel()
         dragInteraction = .none
+        pointerOwner = .none
+        lastAppliedCursorKind = nil
+        pendingLiveDragLocation = nil
+        liveDragFlushScheduled = false
         activeScreenFrame = nil
         windowCandidates = []
         hoveredWindowRect = nil
@@ -1845,7 +2312,7 @@ private struct RegionSelectionHintView: View {
         }
         .padding(.horizontal, GTSpacing.medium)
         .padding(.vertical, GTSpacing.xSmall)
-        .background(Color.black.opacity(reduceTransparency ? 0.92 : 0.72))
+        .background(reduceTransparency ? Color.black : Color.black.opacity(0.72))
         .clipShape(RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)

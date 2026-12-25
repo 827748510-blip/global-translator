@@ -60,6 +60,15 @@ struct AXAccessibilityReaderTests {
 
         #expect(node == nil)
     }
+
+    @Test
+    func secureRoleHelperCoversSecureTextAndPasswordFields() {
+        #expect(SystemAXAttributeReader.isSecureRole(role: "AXTextField", subrole: "AXSecureTextField"))
+        #expect(SystemAXAttributeReader.isSecureRole(role: "AXSecureTextField", subrole: nil))
+        #expect(SystemAXAttributeReader.isSecureRole(role: "AXTextField", subrole: "AXPasswordField"))
+        #expect(SystemAXAttributeReader.isSecureRole(role: "AXPasswordField", subrole: nil))
+        #expect(!SystemAXAttributeReader.isSecureRole(role: "AXTextField", subrole: nil))
+    }
 }
 
 final class RecordingAXAttributeReader: AXAttributeReading, @unchecked Sendable {

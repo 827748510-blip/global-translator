@@ -9,6 +9,7 @@ import GlobalTranslatorRuntime
 import GlobalTranslatorUI
 
 @MainActor
+@Suite(.serialized)
 struct SelectionTranslateControllerTests {
     private func snapshot(_ text: String, bundle: String = "com.apple.TextEdit") -> SelectedTextSnapshot {
         SelectedTextSnapshot(
@@ -413,19 +414,21 @@ struct SelectionTranslateControllerTests {
         try await waitUntil({
             popover.currentContent?.status == .translated
                 && popover.currentContent?.displayTranslation == "另一句"
-        }, timeout: 2)
+        }, timeout: 5)
         #expect(popover.currentContent?.original == "Another sentence")
 
         popover.simulateUserDismiss()
+        let readsBeforeEmpty = reader.readCount
         reader.setResult(.empty)
         select(controller)
+        try await waitUntil { reader.readCount > readsBeforeEmpty }
         try await Task.sleep(for: .milliseconds(25))
         reader.setResult(.snapshot(snapshot("Another sentence")))
         select(controller)
         try await waitUntil({
             popover.currentContent?.status == .translated
                 && popover.currentContent?.displayTranslation == "另一句"
-        }, timeout: 2)
+        }, timeout: 5)
         #expect(popover.currentContent?.original == "Another sentence")
     }
 
@@ -939,7 +942,10 @@ struct SelectionTranslateControllerTests {
         try await Task.sleep(for: .milliseconds(20))
         #expect(popover.currentContent == nil)
         reader.release(.snapshot(snapshot("Second")))
-        try await waitUntil { popover.currentContent?.original == "Second" }
+        try await waitUntil {
+            popover.currentContent?.original == "Second"
+                && popover.currentContent?.status == .translated
+        }
         #expect(popover.currentContent?.status == .translated)
     }
 
@@ -965,10 +971,12 @@ struct SelectionTranslateControllerTests {
         )
     }
 
-    private func waitUntil(_ condition: @escaping () -> Bool, timeout: TimeInterval = 1) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition(), Date() < deadline {
-            try await Task.sleep(for: .milliseconds(5))
+    private func waitUntil(_ condition: @escaping () -> Bool, timeout: TimeInterval = 5) async throws {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while !condition(), ContinuousClock.now < deadline {
+            await Task.yield()
+            if condition() { break }
+            try await Task.sleep(for: .milliseconds(10))
         }
         #expect(condition())
     }
@@ -1092,10 +1100,7 @@ extension ApplicationControllerTests {
         let selection = try #require(controller.selectionTranslate)
         selection.handlePointer(SelectionPointerPhase.down, location: CGPoint(x: 50, y: 90))
         selection.handlePointer(SelectionPointerPhase.up, location: CGPoint(x: 50, y: 90))
-        let deadline = Date().addingTimeInterval(1)
-        while popover.currentContent?.status != .translated, Date() < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitForCapture { popover.currentContent?.status == .translated }
         #expect(popover.currentContent?.displayTranslation == "你好 Hello from Chrome")
         await controller.stop()
     }
@@ -1448,10 +1453,7 @@ extension ApplicationControllerTests {
         let selection = try #require(controller.selectionTranslate)
         selection.handlePointer(.down, location: CGPoint(x: 50, y: 90))
         selection.handlePointer(.up, location: CGPoint(x: 50, y: 90))
-        let translatedDeadline = Date().addingTimeInterval(1)
-        while popover.currentContent?.status != .translated, Date() < translatedDeadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitForCapture { popover.currentContent?.status == .translated }
         #expect(popover.currentContent?.status == .translated)
 
         controller.selectBackend(.deepSeekCloud)
@@ -1632,5 +1634,180 @@ extension ApplicationControllerTests {
             text += unit
         }
         return String(text.prefix(characters))
+    }
+
+    @Test
+    func optimizePromptStreamingCachesPerModeAndFlagsTruncation() async throws {
+        actor CountingPlainBackend: TranslationBackend {
+            let kind: BackendKind = .local
+            private(set) var streamCalls = 0
+            private(set) var lastOptions: PlainCompletionOptions?
+
+            func healthCheck() async -> BackendHealth {
+                BackendHealth(status: .healthy, message: "ok")
+            }
+
+            func translate(_ request: TranslationRequest) async throws -> TranslationResult {
+                TranslationResult(windowRevision: request.windowRevision, translations: [])
+            }
+
+            func streamPlain(
+                system _: String,
+                user _: String,
+                options: PlainCompletionOptions,
+                onDelta: @escaping @Sendable (String) async -> Void
+            ) async throws -> String {
+                streamCalls += 1
+                lastOptions = options
+                await onDelta("优化后的")
+                await onDelta("结果")
+                return "优化后的结果"
+            }
+        }
+
+        let backend = CountingPlainBackend()
+        let coordinator = TranslationCoordinator(
+            backends: [backend],
+            permissions: FakePermissionController(snapshot: .allGranted)
+        )
+        let store = RecordingConfigurationStore(configuration: AppConfiguration(
+            autoTranslateEnabled: false,
+            backend: .local,
+            localModel: "test"
+        ))
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: makeComponents(store: store, coordinator: coordinator)
+        )
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+        let session = try #require(controller.session)
+
+        var partials: [String] = []
+        let first = try await session.optimizePromptStreaming(
+            "帮我把这段话写清楚",
+            mode: .taskInstruction,
+            bypassCache: false
+        ) { partial in
+            partials.append(partial)
+        }
+        #expect(first.text == "优化后的结果")
+        #expect(!first.sourceWasTruncated)
+        #expect(!partials.isEmpty)
+        #expect(await backend.streamCalls == 1)
+        #expect(await backend.lastOptions?.temperature == PromptOptimizeMode.taskInstruction.generationTemperature)
+
+        // Second call with same source + mode hits cache.
+        let cached = try await session.optimizePromptStreaming(
+            "帮我把这段话写清楚",
+            mode: .taskInstruction,
+            bypassCache: false
+        ) { _ in }
+        #expect(cached.text == "优化后的结果")
+        #expect(await backend.streamCalls == 1)
+
+        // Explicit bypassCache regenerates.
+        _ = try await session.optimizePromptStreaming(
+            "帮我把这段话写清楚",
+            mode: .taskInstruction,
+            bypassCache: true
+        ) { _ in }
+        #expect(await backend.streamCalls == 2)
+
+        // Oversized input flags truncation cleanly.
+        let longInput = String(repeating: "测", count: SelectionTranslateSupport.maxSourceCharacters + 200)
+        let truncated = try await session.optimizePromptStreaming(
+            longInput,
+            mode: .communicationPolish,
+            bypassCache: false
+        ) { _ in }
+        #expect(truncated.sourceWasTruncated)
+        await controller.stop()
+    }
+
+    @Test
+    func optimizeModeSwitchAutoRerunsAndEmptyResultUsesOptimizeErrorCopy() async throws {
+        @MainActor
+        final class OptimizeStreamingSpy: SelectionTranslating {
+            var calls: [(text: String, mode: PromptOptimizeMode, bypassCache: Bool)] = []
+            var nextResult = "优化版本"
+
+            func translateSelection(_: String) async throws -> SelectionTranslationOutcome {
+                SelectionTranslationOutcome(text: "译文")
+            }
+
+            func optimizePrompt(_ text: String, mode _: PromptOptimizeMode) async throws -> String {
+                text
+            }
+
+            func optimizePromptStreaming(
+                _ text: String,
+                mode: PromptOptimizeMode,
+                bypassCache: Bool,
+                onPartial: @escaping @MainActor @Sendable (String) -> Void
+            ) async throws -> SelectionOptimizeOutcome {
+                calls.append((text, mode, bypassCache))
+                if nextResult.isEmpty {
+                    throw SelectionTranslateError.optimizeEmptyResult
+                }
+                onPartial("流式")
+                return SelectionOptimizeOutcome(text: nextResult, sourceWasTruncated: false)
+            }
+        }
+
+        let reader = FakeSelectedTextReader(result: .snapshot(SelectedTextSnapshot(
+            text: "请帮我写一段项目延期说明",
+            screenFrame: CGRect(x: 40, y: 80, width: 120, height: 20),
+            source: .accessibility,
+            bundleIdentifier: "com.apple.TextEdit"
+        )))
+        let popover = FakeSelectionPopover()
+        let spy = OptimizeStreamingSpy()
+        let controller = SelectionTranslateController(
+            reader: reader,
+            popover: popover,
+            monitor: NullSelectionPointerMonitor(),
+            permissions: FakePermissionController(snapshot: .allGranted),
+            logger: RecordingLogger(),
+            translator: { spy },
+            settleDelay: .milliseconds(10),
+            unavailableDismissDelay: .milliseconds(50)
+        )
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline {
+                await Task.yield()
+                if condition() { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(condition())
+        }
+        controller.setEnabled(true)
+        controller.handlePointer(.down, location: CGPoint(x: 50, y: 90))
+        controller.handlePointer(.up, location: CGPoint(x: 50, y: 90))
+        try await waitFor { popover.currentContent?.status == .translated }
+
+        popover.simulateOptimize()
+        try await waitFor { popover.currentContent?.status == .optimized }
+        #expect(spy.calls.count == 1)
+        #expect(spy.calls[0].bypassCache == false)
+
+        // Switching mode while showing optimized result auto-reruns with cached mode allowed.
+        popover.simulateOptimizeMode(.wordingFix)
+        try await waitFor { spy.calls.count == 2 && popover.currentContent?.status == .optimized }
+        #expect(spy.calls[1].mode == .wordingFix)
+        #expect(spy.calls[1].bypassCache == false)
+
+        // Clicking Optimize again ("换一版") explicitly bypasses cache.
+        spy.nextResult = "另一版结果"
+        popover.simulateOptimize()
+        try await waitFor { spy.calls.count == 3 && popover.currentContent?.displayTranslation == "另一版结果" }
+        #expect(spy.calls[2].bypassCache == true)
+
+        // Empty optimize result reports "优化失败", never "翻译失败".
+        spy.nextResult = ""
+        popover.simulateOptimize()
+        try await waitFor { popover.currentContent?.status == .failed }
+        #expect(popover.currentContent?.displayTranslation == SelectionTranslateSupport.optimizeFailedCopy)
     }
 }

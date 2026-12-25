@@ -2,13 +2,16 @@ import Foundation
 import Testing
 @testable import GlobalTranslatorApp
 
-/// Temporary background verification against a headless Chrome started with
-/// `--remote-debugging-port=9223`. Skips silently when it is not running so
-/// the suite stays hermetic.
+/// Background verification against a headless Chrome started with
+/// `--remote-debugging-port=9223`. Explicitly skipped unless
+/// `GT_CDP_HEADLESS_TEST=1` is set so skipped tests are reported transparently.
 struct CDPHeadlessVerificationTests {
-    @Test
+    private static var isHeadlessTestEnabled: Bool {
+        ProcessInfo.processInfo.environment["GT_CDP_HEADLESS_TEST"] == "1"
+    }
+
+    @Test(.enabled(if: isHeadlessTestEnabled))
     func headlessChromeExtractsAndReplacesPageText() async throws {
-        guard ProcessInfo.processInfo.environment["GT_CDP_HEADLESS_TEST"] == "1" else { return }
         let translator = CDPInPageTranslator(port: 9223)
         guard await translator.isApplicable(bundleIdentifier: "com.google.Chrome", windowPID: 0) else { return }
         let texts = try await translator.extract(windowRevision: 1)
@@ -28,9 +31,8 @@ struct CDPHeadlessVerificationTests {
 
     /// A window owned by any process other than the debug-enabled browser
     /// must be rejected so the session routes it to the bubble pipeline.
-    @Test
+    @Test(.enabled(if: isHeadlessTestEnabled))
     func foreignProcessWindowIsNotApplicable() async throws {
-        guard ProcessInfo.processInfo.environment["GT_CDP_HEADLESS_TEST"] == "1" else { return }
         let translator = CDPInPageTranslator(port: 9223)
         guard await translator.isApplicable(bundleIdentifier: "com.google.Chrome", windowPID: 0) == false else { return }
         let ownPID = Int32(ProcessInfo.processInfo.processIdentifier)

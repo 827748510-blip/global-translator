@@ -81,7 +81,6 @@ struct ReviewFixTests {
         let id = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
         let translateOutput = #"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"translations\":[{\"segmentId\":\"00000000-0000-0000-0000-000000000001\",\"text\":\"你好\"}]}"}]}]}"#
         let plainOutput = #"{"output":[{"type":"message","content":[{"type":"output_text","text":"优化后"}]}]}"#
-        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         let request = TranslationRequest(windowRevision: 1, items: [TranslationItem(id: id, sourceText: "hello")])
 
         for model in models {
@@ -121,26 +120,6 @@ struct ReviewFixTests {
             } else {
                 Issue.record("missing max_output_tokens for \(model)")
             }
-
-            let visionTransport = ReviewTransport(responses: [
-                HTTPResponse(statusCode: 200, headers: [:], body: Data(translateOutput.utf8))
-            ])
-            let visionBackend = DeepSeekBackend(
-                transport: visionTransport,
-                credentialStore: ReviewCredentials(value: "key"),
-                model: model
-            )
-            _ = try await visionBackend.translate(
-                request,
-                images: [VisionTranslationImage(segmentId: id, pngData: png)]
-            )
-            let visionBody = try #require(await visionTransport.requests.first?.httpBody)
-            let visionPayload = try #require(try JSONSerialization.jsonObject(with: visionBody) as? [String: Any])
-            #expect(visionPayload["model"] as? String == DeepSeekBackend.visionModel)
-            #expect(DeepSeekBackend.visionModel == "deepseek-flash")
-            expectNestedReasoningNone(visionPayload)
-            let serialized = String(decoding: try JSONSerialization.data(withJSONObject: visionPayload), as: UTF8.self)
-            #expect(serialized.contains("input_image"))
         }
     }
 

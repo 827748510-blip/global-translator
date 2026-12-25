@@ -1,6 +1,4 @@
-import CoreGraphics
 import Foundation
-import ImageIO
 import GlobalTranslatorCapture
 import GlobalTranslatorCore
 
@@ -21,7 +19,6 @@ public actor TranslationCoordinator {
     private let targetLanguage: String
     private let clock: any MonotonicClock
     private let eventSink: EngineEventSink?
-    private let cropPreparer: CloudCropPreparer
     private let permissions: any PermissionControlling
     private let revisionGate = RevisionGate()
 
@@ -39,7 +36,6 @@ public actor TranslationCoordinator {
         targetLanguage: String = "zh-Hans",
         clock: any MonotonicClock = SystemMonotonicClock(),
         eventSink: EngineEventSink? = nil,
-        cropPreparer: CloudCropPreparer = CloudCropPreparer(),
         permissions: any PermissionControlling = SystemPermissionController()
     ) {
         var backendMap: [BackendKind: any TranslationBackend] = [:]
@@ -53,7 +49,6 @@ public actor TranslationCoordinator {
         self.batcher = batcher
         self.targetLanguage = targetLanguage
         self.eventSink = eventSink
-        self.cropPreparer = cropPreparer
         self.permissions = permissions
     }
 
@@ -81,13 +76,21 @@ public actor TranslationCoordinator {
         for backend in backends.values { await backend.cancelOutstandingRequests() }
     }
 
-    /// Plain completion for 优化提示词. Does not touch overlay revision gates,
-    /// cache, or engine state, so it cannot stale or cancel window/bridge work
-    /// on a different coordinator.
+    /// Plain completion for 优化提示词 / 划词回退. Protected by the shared
+    /// circuit breaker without touching overlay revision gates or cache.
     public func completePlain(
         system: String,
         user: String,
         backend kind: BackendKind
+    ) async throws -> String {
+        try await completePlain(system: system, user: user, backend: kind, options: .default)
+    }
+
+    public func completePlain(
+        system: String,
+        user: String,
+        backend kind: BackendKind,
+        options: PlainCompletionOptions
     ) async throws -> String {
         try Task.checkCancellation()
         let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -98,13 +101,41 @@ public actor TranslationCoordinator {
         guard let backend = backends[kind] else {
             throw TranslationCoordinatorError.backendNotConfigured(kind)
         }
-        return try await backend.completePlain(system: trimmedSystem, user: trimmedUser)
+        try await circuitBreaker.check()
+        do {
+            let text = try await backend.completePlain(system: trimmedSystem, user: trimmedUser, options: options)
+            await circuitBreaker.recordSuccess()
+            return text
+        } catch is CancellationError {
+            await circuitBreaker.cancelProbe()
+            throw CancellationError()
+        } catch let error as TranslationError {
+            if case .invalidRequest = error {
+                await circuitBreaker.cancelProbe()
+            } else {
+                await circuitBreaker.recordFailure(error)
+            }
+            throw error
+        } catch {
+            await circuitBreaker.recordFailure(.networkFailure)
+            throw error
+        }
     }
 
     public func streamPlain(
         system: String,
         user: String,
         backend kind: BackendKind,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        try await streamPlain(system: system, user: user, backend: kind, options: .default, onDelta: onDelta)
+    }
+
+    public func streamPlain(
+        system: String,
+        user: String,
+        backend kind: BackendKind,
+        options: PlainCompletionOptions,
         onDelta: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
         try Task.checkCancellation()
@@ -116,7 +147,30 @@ public actor TranslationCoordinator {
         guard let backend = backends[kind] else {
             throw TranslationCoordinatorError.backendNotConfigured(kind)
         }
-        return try await backend.streamPlain(system: trimmedSystem, user: trimmedUser, onDelta: onDelta)
+        try await circuitBreaker.check()
+        do {
+            let text = try await backend.streamPlain(
+                system: trimmedSystem,
+                user: trimmedUser,
+                options: options,
+                onDelta: onDelta
+            )
+            await circuitBreaker.recordSuccess()
+            return text
+        } catch is CancellationError {
+            await circuitBreaker.cancelProbe()
+            throw CancellationError()
+        } catch let error as TranslationError {
+            if case .invalidRequest = error {
+                await circuitBreaker.cancelProbe()
+            } else {
+                await circuitBreaker.recordFailure(error)
+            }
+            throw error
+        } catch {
+            await circuitBreaker.recordFailure(.networkFailure)
+            throw error
+        }
     }
 
     public func cachedPlainTranslation(
@@ -164,7 +218,7 @@ public actor TranslationCoordinator {
         snapshot: CaptureSnapshot,
         backend kind: BackendKind,
         modelIdentifier: String,
-        visionFallbackEnabled: Bool
+        visionFallbackEnabled: Bool = false
     ) async throws -> EngineOutput {
         try await translate(
             snapshot: snapshot,
@@ -179,7 +233,7 @@ public actor TranslationCoordinator {
         snapshot: CaptureSnapshot,
         backend kind: BackendKind,
         modelIdentifier: String,
-        visionFallbackEnabled: Bool,
+        visionFallbackEnabled _: Bool = false,
         includeIneligibleText: Bool,
         targetLanguage: String? = nil
     ) async throws -> EngineOutput {
@@ -273,14 +327,6 @@ public actor TranslationCoordinator {
             targetLanguage: targetLanguage,
             sourceLanguage: sourceLanguage
         )
-        let vision = await makeVisionImages(
-            snapshot: snapshot,
-            backendKind: kind,
-            backend: backend,
-            enabled: visionFallbackEnabled,
-            entries: pendingEntries
-        )
-        let textOnlyVision = vision.requested && (!vision.available || vision.imagesByID.isEmpty)
 
         if kind == .deepSeekCloud && batches.count > 1 {
             try await translateBatchesConcurrently(
@@ -292,7 +338,6 @@ public actor TranslationCoordinator {
                 effectiveTargetLanguage: effectiveTargetLanguage,
                 sourceLanguage: sourceLanguage,
                 effectiveCacheScope: effectiveCacheScope,
-                vision: vision,
                 revision: revision,
                 generation: generation,
                 maxConcurrency: 3,
@@ -304,7 +349,6 @@ public actor TranslationCoordinator {
                     batch,
                     snapshot: snapshot,
                     backend: backend,
-                    vision: vision,
                     revision: revision,
                     generation: generation
                 )
@@ -330,14 +374,7 @@ public actor TranslationCoordinator {
             return RenderedTranslation(region: region, text: text)
         }
         let durationMilliseconds = max(0, Int(((clock.now() - startedAt) * 1_000).rounded()))
-        let status: EngineMetricStatus
-        if textOnlyVision {
-            status = .textOnly
-        } else if batches.isEmpty && cacheHitCount > 0 {
-            status = .cacheOnly
-        } else {
-            status = .success
-        }
+        let status: EngineMetricStatus = (batches.isEmpty && cacheHitCount > 0) ? .cacheOnly : .success
         let metrics = EngineMetrics(
             inputRegionCount: snapshot.regions.count,
             eligibleRegionCount: plan.eligibleRegionCount,
@@ -362,18 +399,16 @@ public actor TranslationCoordinator {
         return .keep
     }
 
-    private static let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-
     private func executeBatch(
         _ batch: TranslationBatch,
         snapshot: CaptureSnapshot,
         backend: any TranslationBackend,
-        vision: (requested: Bool, available: Bool, imagesByID: [UUID: VisionTranslationImage]),
         revision: UInt64,
         generation: UInt64
     ) async throws -> TranslationResult {
         try ensureCurrent(revision: revision, generation: generation)
-        if snapshot.source != .pageText {
+        let useCircuitBreaker = snapshot.source != .pageText
+        if useCircuitBreaker {
             do {
                 try await circuitBreaker.check()
                 try ensureCurrent(revision: revision, generation: generation)
@@ -381,37 +416,44 @@ public actor TranslationCoordinator {
                 if case .circuitOpen = error {
                     setState(.circuitOpen)
                     emit(.failed(status: .circuitOpen))
+                } else {
+                    await circuitBreaker.cancelProbe()
                 }
+                throw error
+            } catch {
+                await circuitBreaker.cancelProbe()
                 throw error
             }
         }
 
-        let batchImages = batch.request.items.compactMap { vision.imagesByID[$0.id] }
         do {
             try validateCapturePermission(snapshot)
-            let result = try await Self.send(
-                batch.request,
-                to: backend,
-                images: batchImages,
-                allowVision: vision.available && !batchImages.isEmpty
-            )
+            let result = try await backend.translate(batch.request)
             try ensureCurrent(revision: revision, generation: generation)
             try validateCapturePermission(snapshot)
             try validateTranslationResult(result, expectedRequest: batch.request)
             return result
         } catch let error as CaptureError {
+            if useCircuitBreaker { await circuitBreaker.cancelProbe() }
             throw error
         } catch let error as TranslationCoordinatorError {
+            if useCircuitBreaker { await circuitBreaker.cancelProbe() }
             throw error
         } catch is CancellationError {
+            if useCircuitBreaker { await circuitBreaker.cancelProbe() }
             throw CancellationError()
         } catch {
-            try ensureCurrent(revision: revision, generation: generation)
+            do {
+                try ensureCurrent(revision: revision, generation: generation)
+            } catch {
+                if useCircuitBreaker { await circuitBreaker.cancelProbe() }
+                throw error
+            }
             let translationError = error as? TranslationError ?? .networkFailure
             // Page text from the extension is paced by the content script.
             // Recording those timeouts as circuit failures stalled every
             // tab for 30s after three dense-page batches.
-            if snapshot.source != .pageText {
+            if useCircuitBreaker {
                 await circuitBreaker.recordFailure(translationError)
             }
             try ensureCurrent(revision: revision, generation: generation)
@@ -430,14 +472,14 @@ public actor TranslationCoordinator {
         effectiveTargetLanguage: String,
         sourceLanguage: TranslationSourceLanguage?,
         effectiveCacheScope: String,
-        vision: (requested: Bool, available: Bool, imagesByID: [UUID: VisionTranslationImage]),
         revision: UInt64,
         generation: UInt64,
         maxConcurrency: Int,
         textByRegionID: inout [UUID: String]
     ) async throws {
         try ensureCurrent(revision: revision, generation: generation)
-        if snapshot.source != .pageText {
+        let useCircuitBreaker = snapshot.source != .pageText
+        if useCircuitBreaker {
             do {
                 try await circuitBreaker.check()
                 try ensureCurrent(revision: revision, generation: generation)
@@ -445,30 +487,32 @@ public actor TranslationCoordinator {
                 if case .circuitOpen = error {
                     setState(.circuitOpen)
                     emit(.failed(status: .circuitOpen))
+                } else {
+                    await circuitBreaker.cancelProbe()
                 }
+                throw error
+            } catch {
+                await circuitBreaker.cancelProbe()
                 throw error
             }
         }
-        try validateCapturePermission(snapshot)
+        do {
+            try validateCapturePermission(snapshot)
+        } catch {
+            if useCircuitBreaker { await circuitBreaker.cancelProbe() }
+            throw error
+        }
 
         var nextIndex = 0
         let initialCount = min(maxConcurrency, batches.count)
-        let allowVision = vision.available
-        let imagesByID = vision.imagesByID
 
         do {
             try await withThrowingTaskGroup(of: (TranslationBatch, TranslationResult).self) { group in
                 while nextIndex < initialCount {
                     let batch = batches[nextIndex]
                     nextIndex += 1
-                    let batchImages = batch.request.items.compactMap { imagesByID[$0.id] }
                     group.addTask {
-                        let result = try await Self.send(
-                            batch.request,
-                            to: backend,
-                            images: batchImages,
-                            allowVision: allowVision && !batchImages.isEmpty
-                        )
+                        let result = try await backend.translate(batch.request)
                         return (batch, result)
                     }
                 }
@@ -492,29 +536,31 @@ public actor TranslationCoordinator {
                     if nextIndex < batches.count {
                         let nextBatch = batches[nextIndex]
                         nextIndex += 1
-                        let batchImages = nextBatch.request.items.compactMap { imagesByID[$0.id] }
                         group.addTask {
-                            let nextResult = try await Self.send(
-                                nextBatch.request,
-                                to: backend,
-                                images: batchImages,
-                                allowVision: allowVision && !batchImages.isEmpty
-                            )
+                            let nextResult = try await backend.translate(nextBatch.request)
                             return (nextBatch, nextResult)
                         }
                     }
                 }
             }
         } catch let error as CaptureError {
+            if useCircuitBreaker { await circuitBreaker.cancelProbe() }
             throw error
         } catch let error as TranslationCoordinatorError {
+            if useCircuitBreaker { await circuitBreaker.cancelProbe() }
             throw error
         } catch is CancellationError {
+            if useCircuitBreaker { await circuitBreaker.cancelProbe() }
             throw CancellationError()
         } catch {
-            try ensureCurrent(revision: revision, generation: generation)
+            do {
+                try ensureCurrent(revision: revision, generation: generation)
+            } catch {
+                if useCircuitBreaker { await circuitBreaker.cancelProbe() }
+                throw error
+            }
             let translationError = error as? TranslationError ?? .networkFailure
-            if snapshot.source != .pageText {
+            if useCircuitBreaker {
                 await circuitBreaker.recordFailure(translationError)
             }
             try ensureCurrent(revision: revision, generation: generation)
@@ -565,16 +611,7 @@ public actor TranslationCoordinator {
 
     private func validateCapturePermission(_ snapshot: CaptureSnapshot) throws {
         do {
-            let currentPermissions = permissions.snapshot
-            if snapshot.descriptor.bundleIdentifier == "selection.translate" {
-                if currentPermissions.secureInputEnabled {
-                    throw CaptureError.protected(.secureInput)
-                }
-                if currentPermissions.sessionLocked {
-                    throw CaptureError.protected(.sessionLocked)
-                }
-            }
-            try currentPermissions.validateCapture(source: snapshot.source)
+            try permissions.snapshot.validateCapture(source: snapshot.source)
         } catch let error as CaptureError {
             if case .protected = error {
                 setState(.listening)
@@ -595,77 +632,6 @@ public actor TranslationCoordinator {
         await cancelPendingRequests()
         await cache.removeAll()
         await circuitBreaker.reset()
-    }
-
-    private nonisolated static func send(
-        _ request: TranslationRequest,
-        to backend: any TranslationBackend,
-        images: [VisionTranslationImage],
-        allowVision: Bool
-    ) async throws -> TranslationResult {
-        if allowVision, let visionBackend = backend as? any VisionTranslationBackend {
-            return try await visionBackend.translate(request, images: images)
-        }
-        return try await backend.translate(request)
-    }
-
-    private func makeVisionImages(
-        snapshot: CaptureSnapshot,
-        backendKind: BackendKind,
-        backend: any TranslationBackend,
-        enabled: Bool,
-        entries: [TranslationBatchEntry]
-    ) async -> (requested: Bool, available: Bool, imagesByID: [UUID: VisionTranslationImage]) {
-        guard enabled,
-              backendKind == .deepSeekCloud,
-              snapshot.source == .visionOCR,
-              let image = snapshot.capturedImage else {
-            return (false, false, [:])
-        }
-        let available = backend is any VisionTranslationBackend
-        let cropPreparer = self.cropPreparer
-        let regions = entries.flatMap(\.regions)
-        let windowFrame = snapshot.descriptor.frame
-        var representativeIDByRegionID: [UUID: UUID] = [:]
-        representativeIDByRegionID.reserveCapacity(regions.count)
-        for entry in entries {
-            for region in entry.regions {
-                representativeIDByRegionID[region.id] = entry.item.id
-            }
-        }
-        let repMap = representativeIDByRegionID
-        return await Task.detached(priority: .userInitiated) {
-            let lowConfidence = cropPreparer.prepare(
-                image: image,
-                regions: regions,
-                windowFrame: windowFrame
-            )
-            guard !lowConfidence.isEmpty else {
-                return (false, available, [:])
-            }
-            var imagesByID: [UUID: VisionTranslationImage] = [:]
-            for crop in lowConfidence.prefix(DeepSeekBackend.maximumVisionImages) {
-                guard let data = Self.encodePNG(crop.image),
-                      data.count >= 8,
-                      data.starts(with: Self.pngMagic) else {
-                    continue
-                }
-                let segmentID = repMap[crop.regionID] ?? crop.regionID
-                guard imagesByID[segmentID] == nil else { continue }
-                imagesByID[segmentID] = VisionTranslationImage(segmentId: segmentID, pngData: data)
-            }
-            return (true, available, imagesByID)
-        }.value
-    }
-
-    private nonisolated static func encodePNG(_ image: CGImage) -> Data? {
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return data as Data
     }
 
     private func ensureCurrent(revision: UInt64, generation: UInt64) throws {

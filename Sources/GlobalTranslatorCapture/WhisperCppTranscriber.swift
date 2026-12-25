@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import GlobalTranslatorCore
 import os
 
 public struct AudioPCMChunk: Sendable {
@@ -36,6 +37,11 @@ public enum WhisperTranscribeError: Error, Equatable, Sendable {
 public protocol SpeechTranscribing: Sendable {
     var isAvailable: Bool { get }
     func transcribeEnglish(pcm16Mono16k: Data) async throws -> WhisperTranscript
+    func stop()
+}
+
+public extension SpeechTranscribing {
+    func stop() {}
 }
 
 public protocol WhisperProcessRunning: Sendable {
@@ -81,7 +87,17 @@ public struct FoundationWhisperProcessRunner: WhisperProcessRunning, Sendable {
         func wait(timeout: TimeInterval) {
             let alreadyDone = state.withLock { $0.cancelled || $0.terminated }
             if alreadyDone { return }
-            _ = semaphore.wait(timeout: .now() + max(timeout, 1))
+            _ = semaphore.wait(timeout: .now() + max(timeout, 0.05))
+        }
+
+        func waitForTermination(timeout: TimeInterval) -> Bool {
+            if state.withLock({ $0.terminated }) { return true }
+            let deadline = Date().addingTimeInterval(max(timeout, 0.05))
+            while Date() < deadline {
+                if state.withLock({ $0.terminated }) { return true }
+                _ = semaphore.wait(timeout: .now() + 0.02)
+            }
+            return state.withLock { $0.terminated }
         }
 
         var isCancelled: Bool { state.withLock { $0.cancelled } }
@@ -198,8 +214,10 @@ public struct FoundationWhisperProcessRunner: WhisperProcessRunning, Sendable {
         }
         try process.run()
         cancelState.wait(timeout: timeout)
-        if process.isRunning {
-            process.terminate()
+        if process.isRunning || cancelState.isCancelled {
+            Self.terminateAndReap(process, waitForTermination: { waitSeconds in
+                cancelState.waitForTermination(timeout: waitSeconds)
+            })
             throw cancelState.isCancelled ? CancellationError() : WhisperTranscribeError.failed
         }
         stdout.fileHandleForReading.readabilityHandler = nil
@@ -218,6 +236,41 @@ public struct FoundationWhisperProcessRunner: WhisperProcessRunning, Sendable {
             return fallback
         }
         throw WhisperTranscribeError.failed
+    }
+
+    fileprivate static func terminateAndReap(
+        _ process: Process,
+        gracePeriod: TimeInterval = 0.4,
+        killWaitPeriod: TimeInterval = 0.5,
+        waitForTermination: ((TimeInterval) -> Bool)? = nil
+    ) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let exitedGracefully: Bool
+        if let waitForTermination {
+            exitedGracefully = waitForTermination(gracePeriod) || !process.isRunning
+        } else {
+            exitedGracefully = pollExit(process, timeout: gracePeriod)
+        }
+        if !exitedGracefully && process.isRunning {
+            let pid = process.processIdentifier
+            if pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+            if let waitForTermination {
+                _ = waitForTermination(killWaitPeriod)
+            } else {
+                _ = pollExit(process, timeout: killWaitPeriod)
+            }
+        }
+    }
+
+    private static func pollExit(_ process: Process, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(max(timeout, 0.05))
+        while process.isRunning && Date() < deadline {
+            Darwin.usleep(10_000)
+        }
+        return !process.isRunning
     }
 }
 
@@ -258,6 +311,10 @@ public final class WhisperCppTranscriber: SpeechTranscribing, @unchecked Sendabl
     }
 
     deinit {
+        persistentServer?.stop()
+    }
+
+    public func stop() {
         persistentServer?.stop()
     }
 
@@ -487,12 +544,10 @@ private final class PersistentWhisperServer: @unchecked Sendable {
     private let idleTimeout: TimeInterval = 45
 
     init() {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.httpCookieStorage = nil
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 20
-        self.session = URLSession(configuration: config)
+        self.session = LoopbackURLSessionFactory.makeSession(
+            requestTimeout: 15,
+            resourceTimeout: 20
+        )
     }
 
     deinit {
@@ -517,8 +572,8 @@ private final class PersistentWhisperServer: @unchecked Sendable {
         }
         outH?.readabilityHandler = nil
         errH?.readabilityHandler = nil
-        if let proc, proc.isRunning {
-            proc.terminate()
+        if let proc {
+            FoundationWhisperProcessRunner.terminateAndReap(proc, gracePeriod: 0.3, killWaitPeriod: 0.3)
         }
     }
 
@@ -610,29 +665,39 @@ private final class PersistentWhisperServer: @unchecked Sendable {
             state.port = port
         }
 
-        guard let healthURL = URL(string: "http://127.0.0.1:\(port)/") else {
+        let pid = process.processIdentifier
+        guard let healthURL = URL(string: "http://127.0.0.1:\(port)/health"),
+              let rootURL = URL(string: "http://127.0.0.1:\(port)/") else {
             stop()
             throw WhisperTranscribeError.failed
         }
-        let deadline = Date().addingTimeInterval(5.0)
-        while Date() < deadline {
-            try Task.checkCancellation()
-            guard process.isRunning else {
-                stop()
-                throw WhisperTranscribeError.failed
+        do {
+            let deadline = Date().addingTimeInterval(5.0)
+            while Date() < deadline {
+                try Task.checkCancellation()
+                guard process.isRunning else {
+                    throw WhisperTranscribeError.failed
+                }
+                if WhisperServerHealth.processOwnsListeningPort(pid: pid, port: port) {
+                    for probeURL in [healthURL, rootURL] {
+                        try Task.checkCancellation()
+                        var probe = URLRequest(url: probeURL)
+                        probe.timeoutInterval = 0.3
+                        if let (data, resp) = try? await session.data(for: probe),
+                           let http = resp as? HTTPURLResponse,
+                           WhisperServerHealth.isValidHealthResponse(statusCode: http.statusCode, body: data) {
+                            scheduleIdleShutdown()
+                            return port
+                        }
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(25))
             }
-            var probe = URLRequest(url: healthURL)
-            probe.timeoutInterval = 0.3
-            if let (_, resp) = try? await session.data(for: probe),
-               let http = resp as? HTTPURLResponse,
-               (200..<500).contains(http.statusCode) {
-                scheduleIdleShutdown()
-                return port
-            }
-            try await Task.sleep(for: .milliseconds(25))
+            throw WhisperTranscribeError.failed
+        } catch {
+            stop()
+            throw error
         }
-        stop()
-        throw WhisperTranscribeError.failed
     }
 
     private func scheduleIdleShutdown() {
@@ -670,5 +735,63 @@ private final class PersistentWhisperServer: @unchecked Sendable {
         guard nameOK else { return nil }
         let port = UInt16(bigEndian: addr.sin_port)
         return port > 0 ? port : nil
+    }
+}
+
+enum WhisperServerHealth {
+    /// Accepts only HTTP 200 responses carrying a legitimate `whisper-server`
+    /// health signature (`/health` JSON `{"status":"ok"}` or root HTML/text
+    /// referencing whisper / inference). Rejects 401/404/3xx/5xx and unrelated
+    /// local services.
+    static func isValidHealthResponse(statusCode: Int, body: Data) -> Bool {
+        guard statusCode == 200, !body.isEmpty else { return false }
+        if let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           let status = json["status"] as? String {
+            return status.lowercased() == "ok"
+        }
+        let text = String(decoding: body, as: UTF8.self).lowercased()
+        return text.contains("whisper") || text.contains("/inference") || text.contains("inference")
+    }
+
+    /// Confirms via Darwin `proc_pidfdinfo` that `pid` itself holds a listening
+    /// TCP socket on `port`, preventing port-hijacking by an unrelated process.
+    static func processOwnsListeningPort(pid: pid_t, port: UInt16) -> Bool {
+        guard pid > 0, port > 0 else { return false }
+        let initialBytes = Darwin.proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard initialBytes > 0 else { return false }
+        let entryStride = MemoryLayout<proc_fdinfo>.stride
+        let capacity = Int(initialBytes) / entryStride + 16
+        var fds = Array(repeating: proc_fdinfo(), count: capacity)
+        let actualBytes = fds.withUnsafeMutableBytes { rawBuffer -> Int32 in
+            guard let base = rawBuffer.baseAddress else { return 0 }
+            return Darwin.proc_pidinfo(pid, PROC_PIDLISTFDS, 0, base, Int32(rawBuffer.count))
+        }
+        guard actualBytes > 0 else { return false }
+        let count = min(Int(actualBytes) / entryStride, fds.count)
+        for index in 0..<count {
+            let fdInfo = fds[index]
+            guard Int(fdInfo.proc_fdtype) == Int(PROX_FDTYPE_SOCKET) else { continue }
+            var socketInfo = socket_fdinfo()
+            let size = Int32(MemoryLayout<socket_fdinfo>.size)
+            let read = Darwin.proc_pidfdinfo(
+                pid,
+                fdInfo.proc_fd,
+                PROC_PIDFDSOCKETINFO,
+                &socketInfo,
+                size
+            )
+            guard read == size else { continue }
+            guard Int(socketInfo.psi.soi_kind) == Int(SOCKINFO_TCP),
+                  Int(socketInfo.psi.soi_proto.pri_tcp.tcpsi_state) == Int(TSI_S_LISTEN) else {
+                continue
+            }
+            let localPort = UInt16(
+                bigEndian: UInt16(truncatingIfNeeded: socketInfo.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport)
+            )
+            if localPort == port {
+                return true
+            }
+        }
+        return false
     }
 }

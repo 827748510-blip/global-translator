@@ -235,23 +235,49 @@ public enum TranslationPriorityContext {
     @TaskLocal public static var current: TranslationRequestPriority = .normal
 }
 
+public struct PlainCompletionOptions: Equatable, Sendable {
+    public let temperature: Double?
+    public let maxTokens: Int?
+
+    public static let `default` = PlainCompletionOptions()
+
+    public init(temperature: Double? = nil, maxTokens: Int? = nil) {
+        self.temperature = temperature
+        self.maxTokens = maxTokens
+    }
+}
+
 public protocol TranslationBackend: Sendable {
     var kind: BackendKind { get }
     func healthCheck() async -> BackendHealth
+    func lightweightHealthCheck() async -> BackendHealth
     func translate(_ request: TranslationRequest) async throws -> TranslationResult
     func completePlain(system: String, user: String) async throws -> String
+    func completePlain(system: String, user: String, options: PlainCompletionOptions) async throws -> String
     func streamPlain(
         system: String,
         user: String,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String
+    func streamPlain(
+        system: String,
+        user: String,
+        options: PlainCompletionOptions,
         onDelta: @escaping @Sendable (String) async -> Void
     ) async throws -> String
     func cancelOutstandingRequests() async
 }
 
 public extension TranslationBackend {
+    func lightweightHealthCheck() async -> BackendHealth {
+        await healthCheck()
+    }
     func cancelOutstandingRequests() async {}
     func completePlain(system: String, user: String) async throws -> String {
         throw TranslationError.invalidConfiguration("plain completion is not supported")
+    }
+    func completePlain(system: String, user: String, options _: PlainCompletionOptions) async throws -> String {
+        try await completePlain(system: system, user: user)
     }
     func streamPlain(
         system: String,
@@ -264,22 +290,12 @@ public extension TranslationBackend {
         }
         return text
     }
-}
-
-public struct VisionTranslationImage: Equatable, Sendable {
-    public let segmentId: UUID
-    public let pngData: Data
-    public let mime = "image/png"
-
-    public init(segmentId: UUID, pngData: Data) {
-        self.segmentId = segmentId
-        self.pngData = pngData
+    func streamPlain(
+        system: String,
+        user: String,
+        options _: PlainCompletionOptions,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        try await streamPlain(system: system, user: user, onDelta: onDelta)
     }
-}
-
-public protocol VisionTranslationBackend: TranslationBackend {
-    func translate(
-        _ request: TranslationRequest,
-        images: [VisionTranslationImage]
-    ) async throws -> TranslationResult
 }

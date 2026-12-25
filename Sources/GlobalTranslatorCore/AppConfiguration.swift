@@ -1,9 +1,17 @@
 import Foundation
 
 public struct AppConfiguration: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+
+    public var schemaVersion: Int
     public var autoTranslateEnabled: Bool
     public var backend: BackendKind
-    public var visionFallbackEnabled: Bool
+    /// Retired legacy setting. Retained as a property for backwards-compatible
+    /// decoding and source compatibility, but always forced to `false`.
+    public var visionFallbackEnabled: Bool {
+        get { false }
+        set { _ = newValue }
+    }
     public var localBaseURL: URL
     public var localModel: String
     /// Cloud model id persisted in config.json. The API key itself is never stored here.
@@ -48,11 +56,13 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
         saveScreenshotImage: Bool = false,
         copyScreenshotImage: Bool = false,
         screenshotSaveDirectory: String = Self.defaultScreenshotSaveDirectory,
-        githubStarPromptDismissed: Bool = false
+        githubStarPromptDismissed: Bool = false,
+        schemaVersion: Int = Self.currentSchemaVersion
     ) {
+        self.schemaVersion = schemaVersion > 0 ? schemaVersion : Self.currentSchemaVersion
         self.autoTranslateEnabled = autoTranslateEnabled
         self.backend = backend
-        self.visionFallbackEnabled = visionFallbackEnabled
+        _ = visionFallbackEnabled
         self.localBaseURL = localBaseURL
         self.localModel = localModel
         self.deepSeekModel = Self.resolvedDeepSeekModel(deepSeekModel)
@@ -110,6 +120,7 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case schemaVersion
         case autoTranslateEnabled
         case backend
         case visionFallbackEnabled
@@ -131,9 +142,19 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let decodedVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion),
+           decodedVersion > 0 {
+            schemaVersion = decodedVersion
+        } else {
+            schemaVersion = Self.currentSchemaVersion
+        }
         autoTranslateEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoTranslateEnabled) ?? false
-        backend = try container.decodeIfPresent(BackendKind.self, forKey: .backend) ?? .deepSeekCloud
-        visionFallbackEnabled = try container.decodeIfPresent(Bool.self, forKey: .visionFallbackEnabled) ?? false
+        if let rawBackend = try container.decodeIfPresent(String.self, forKey: .backend) {
+            backend = BackendKind(rawValue: rawBackend) ?? .deepSeekCloud
+        } else {
+            backend = .deepSeekCloud
+        }
+        _ = try container.decodeIfPresent(Bool.self, forKey: .visionFallbackEnabled)
         localBaseURL = try container.decodeIfPresent(URL.self, forKey: .localBaseURL) ?? Self.defaultLocalBaseURL
         localModel = try container.decodeIfPresent(String.self, forKey: .localModel) ?? ""
         deepSeekModel = Self.resolvedDeepSeekModel(try container.decodeIfPresent(String.self, forKey: .deepSeekModel) ?? "")
@@ -144,7 +165,11 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
         translatedBundleIDs = try container.decodeIfPresent([String].self, forKey: .translatedBundleIDs) ?? []
         selectionTranslateEnabled = try container.decodeIfPresent(Bool.self, forKey: .selectionTranslateEnabled) ?? true
         videoTranslateEnabled = try container.decodeIfPresent(Bool.self, forKey: .videoTranslateEnabled) ?? false
-        promptOptimizeMode = try container.decodeIfPresent(PromptOptimizeMode.self, forKey: .promptOptimizeMode) ?? .communicationPolish
+        if let rawOptimizeMode = try container.decodeIfPresent(String.self, forKey: .promptOptimizeMode) {
+            promptOptimizeMode = PromptOptimizeMode.migrating(from: rawOptimizeMode)
+        } else {
+            promptOptimizeMode = .communicationPolish
+        }
         if let hotkey = try container.decodeIfPresent(KeyboardShortcutSpec.self, forKey: .screenshotTranslateHotkey),
            hotkey.isValid {
             screenshotTranslateHotkey = hotkey
@@ -161,9 +186,10 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
         try container.encode(autoTranslateEnabled, forKey: .autoTranslateEnabled)
         try container.encode(backend, forKey: .backend)
-        try container.encode(visionFallbackEnabled, forKey: .visionFallbackEnabled)
+        try container.encode(false, forKey: .visionFallbackEnabled)
         try container.encode(localBaseURL, forKey: .localBaseURL)
         try container.encode(localModel, forKey: .localModel)
         try container.encode(deepSeekModel, forKey: .deepSeekModel)

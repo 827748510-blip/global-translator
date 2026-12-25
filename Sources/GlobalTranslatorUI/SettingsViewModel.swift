@@ -41,6 +41,7 @@ public final class SettingsViewModel {
         }
     }
     public var isAutomaticTranslationEnabled = false
+    public var isVerifyingAutomaticTranslation = false
     public var isSelectionTranslateEnabled = true
     public var isVideoTranslateEnabled = false
     public var promptOptimizeMode: PromptOptimizeMode = .communicationPolish
@@ -72,9 +73,17 @@ public final class SettingsViewModel {
     /// the backend selection or local configuration changes.
     public var backendReady = false
 
+    /// Reactive height ceiling synced from the active screen by StatusItemController.
+    public var popoverMaxHeight: CGFloat = GTPopoverMetrics.defaultMaxHeight
+
     // MARK: - Navigation & feedback state
 
-    public var selectedTab: SettingsTab = .translation
+    public var selectedTab: SettingsTab = .translation {
+        didSet {
+            guard oldValue != selectedTab else { return }
+            cancelRecordingScreenshotHotkey()
+        }
+    }
     public var actionFeedbackMessage: String?
 
     // MARK: - User-editable state
@@ -87,11 +96,23 @@ public final class SettingsViewModel {
     public var isReplacingKey = false
     public var keyOperation: KeyOperationState = .idle
     public var connectionTest: ConnectionTestState = .idle
+    public var isClearingCache = false
+    public var isQuitting = false
 
     // MARK: - Confirmation state
 
-    public var isDeleteKeyConfirmationPresented = false
-    public var isClearCacheConfirmationPresented = false
+    public var isDeleteKeyConfirmationPresented = false {
+        didSet {
+            guard oldValue != isDeleteKeyConfirmationPresented else { return }
+            actions.setModalDialogPresented(isDeleteKeyConfirmationPresented)
+        }
+    }
+    public var isClearCacheConfirmationPresented = false {
+        didSet {
+            guard oldValue != isClearCacheConfirmationPresented else { return }
+            actions.setModalDialogPresented(isClearCacheConfirmationPresented)
+        }
+    }
 
     /// 窗口覆盖层与扩展桥的目标语言固定为简体中文；划词/截图方向按内容判定。
     public let targetLanguageDisplayName = "简体中文"
@@ -100,7 +121,14 @@ public final class SettingsViewModel {
     public var onStatusChange: ((MenuBarStatus) -> Void)?
 
     @ObservationIgnored
+    public private(set) var backendRequestGeneration: UInt64 = 0
+
+    @ObservationIgnored
     private let actions: SettingsActions
+    @ObservationIgnored
+    private var appliedLocalBaseURL: String?
+    @ObservationIgnored
+    private var appliedLocalModel: String?
     @ObservationIgnored
     private var lastValidatedLocalBaseURL: String?
     @ObservationIgnored
@@ -158,7 +186,7 @@ public final class SettingsViewModel {
     }
 
     public var visibleAutomaticEnableBlockedReason: String? {
-        guard !isAutomaticTranslationEnabled else { return nil }
+        guard !isAutomaticTranslationEnabled, !isVerifyingAutomaticTranslation else { return nil }
         return automaticEnableBlockedReason
     }
 
@@ -181,29 +209,46 @@ public final class SettingsViewModel {
         return nil
     }
 
-    /// True when the string is a URL whose host is a loopback address.
+    /// True when the string is a valid loopback local endpoint URL.
     static func isLoopbackURL(_ string: String) -> Bool {
-        guard let url = URL(string: string.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased() else { return false }
-        return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed) else { return false }
+        return (try? EndpointValidator.validateLocalBaseURL(url)) != nil
+    }
+
+    /// Synchronizes the integration layer's effective local configuration so the
+    /// view model can detect unapplied edits before running a connection test.
+    public func syncAppliedLocalConfiguration(baseURL: String, model: String) {
+        appliedLocalBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        appliedLocalModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Records an already validated local endpoint and its discovered models
+    /// (for example after startup health check) so switching within that catalog
+    /// preserves readiness and automatic translation.
+    public func recordValidatedLocalEndpoint(baseURL: String, models: [String]) {
+        lastValidatedLocalBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastValidatedLocalModels = Set(models)
     }
 
     // MARK: - General
 
     public func setAutomaticTranslation(_ enabled: Bool) {
         if enabled {
-            guard !isAutomaticTranslationEnabled else { return }
+            guard !isAutomaticTranslationEnabled, !isVerifyingAutomaticTranslation else { return }
             guard canEnableAutomaticTranslation else {
                 // Refused: state and integration layer stay untouched.
                 healthMessage = automaticEnableBlockedReason
                 return
             }
-            isAutomaticTranslationEnabled = true
+            // Wait for the integration layer's health verification to confirm
+            // before flipping `isAutomaticTranslationEnabled` to true so the
+            // switch never flashes on and bounces back off.
+            isVerifyingAutomaticTranslation = true
             actions.setAutomaticTranslation(true)
         } else {
-            guard isAutomaticTranslationEnabled else { return }
+            guard isAutomaticTranslationEnabled || isVerifyingAutomaticTranslation else { return }
+            isVerifyingAutomaticTranslation = false
             isAutomaticTranslationEnabled = false
             actions.setAutomaticTranslation(false)
         }
@@ -282,9 +327,12 @@ public final class SettingsViewModel {
     }
 
     public func selectBackend(_ kind: BackendKind) {
+        cancelRecordingScreenshotHotkey()
+        backendRequestGeneration &+= 1
         selectedBackend = kind
         connectionTest = .idle
         backendReady = false
+        isVerifyingAutomaticTranslation = false
         lastValidatedLocalBaseURL = nil
         lastValidatedLocalModels = []
         isReplacingKey = false
@@ -298,9 +346,15 @@ public final class SettingsViewModel {
     public func saveKey() async {
         let trimmed = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSaveKey, !trimmed.isEmpty else { return }
+        let generation = backendRequestGeneration
+        let expectedBackend = selectedBackend
         keyOperation = .inProgress
         do {
             try await actions.saveAPIKey(trimmed)
+            guard backendRequestGeneration == generation, selectedBackend == expectedBackend else {
+                if keyOperation == .inProgress { keyOperation = .idle }
+                return
+            }
             keyDraft = ""
             keyConfigured = true
             isReplacingKey = false
@@ -311,25 +365,36 @@ public final class SettingsViewModel {
             keyOperation = .idle
             showActionFeedback("已保存 API Key 到钥匙串")
         } catch {
+            guard backendRequestGeneration == generation, selectedBackend == expectedBackend else {
+                if keyOperation == .inProgress { keyOperation = .idle }
+                return
+            }
             // Draft is preserved so the user can retry; it is never logged.
             keyOperation = .failure(Self.describe(error))
         }
     }
 
     public func requestDeleteKey() {
-        guard keyConfigured else { return }
+        guard keyConfigured, keyOperation != .inProgress else { return }
         isDeleteKeyConfirmationPresented = true
     }
 
     public func confirmDeleteKey() async {
+        guard keyOperation != .inProgress else { return }
         guard keyConfigured else {
             isDeleteKeyConfirmationPresented = false
             return
         }
+        let generation = backendRequestGeneration
+        let expectedBackend = selectedBackend
         isDeleteKeyConfirmationPresented = false
         keyOperation = .inProgress
         do {
             try await actions.deleteAPIKey()
+            guard backendRequestGeneration == generation, selectedBackend == expectedBackend else {
+                if keyOperation == .inProgress { keyOperation = .idle }
+                return
+            }
             keyConfigured = false
             keyDraft = ""
             isReplacingKey = false
@@ -337,6 +402,10 @@ public final class SettingsViewModel {
             keyOperation = .idle
             showActionFeedback("已删除 API Key")
         } catch {
+            guard backendRequestGeneration == generation, selectedBackend == expectedBackend else {
+                if keyOperation == .inProgress { keyOperation = .idle }
+                return
+            }
             keyOperation = .failure(Self.describe(error))
         }
     }
@@ -362,9 +431,37 @@ public final class SettingsViewModel {
 
     public func testConnection() async {
         guard canTestConnection else { return }
+        if selectedBackend == .local {
+            let trimmedURL = localBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedModel = localModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.isLoopbackURL(trimmedURL) else {
+                let message = "请使用本机回环服务地址"
+                connectionTest = .failed(message)
+                healthMessage = message
+                backendReady = false
+                lastValidatedLocalBaseURL = nil
+                lastValidatedLocalModels = []
+                return
+            }
+            if trimmedURL != appliedLocalBaseURL || trimmedModel != appliedLocalModel {
+                guard commitLocalConfigurationIfValid(showFeedback: false) else {
+                    return
+                }
+            }
+        }
+        let generation = backendRequestGeneration
+        let expectedBackend = selectedBackend
+        let expectedLocalURL = localBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         connectionTest = .testing
         do {
             let health = try await actions.testConnection()
+            guard backendRequestGeneration == generation,
+                  selectedBackend == expectedBackend,
+                  (expectedBackend != .local
+                    || localBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) == expectedLocalURL) else {
+                if connectionTest == .testing { connectionTest = .idle }
+                return
+            }
             let supportedModels = selectedBackend == .deepSeekCloud
                 ? health.availableModels.filter(AppConfiguration.isSupportedDeepSeekModel)
                 : health.availableModels
@@ -375,8 +472,7 @@ public final class SettingsViewModel {
                 backendReady = true
                 availableModels = supportedModels
                 if selectedBackend == .local {
-                    lastValidatedLocalBaseURL = localBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                    lastValidatedLocalModels = Set(supportedModels)
+                    recordValidatedLocalEndpoint(baseURL: expectedLocalURL, models: supportedModels)
                 } else {
                     lastValidatedLocalBaseURL = nil
                     lastValidatedLocalModels = []
@@ -425,6 +521,10 @@ public final class SettingsViewModel {
                 }
             }
         } catch {
+            guard backendRequestGeneration == generation, selectedBackend == expectedBackend else {
+                if connectionTest == .testing { connectionTest = .idle }
+                return
+            }
             lastValidatedLocalBaseURL = nil
             lastValidatedLocalModels = []
             let message = Self.describe(error)
@@ -437,22 +537,49 @@ public final class SettingsViewModel {
     // MARK: - Local backend
 
     public func commitLocalConfiguration() {
+        _ = commitLocalConfigurationIfValid(showFeedback: true)
+    }
+
+    @discardableResult
+    private func commitLocalConfigurationIfValid(showFeedback: Bool) -> Bool {
         let trimmedURL = localBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return }
+        let trimmedModel = localModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else {
+            return false
+        }
+        guard Self.isLoopbackURL(trimmedURL) else {
+            let message = "请使用本机回环服务地址"
+            healthMessage = message
+            connectionTest = .failed(message)
+            return false
+        }
+        let urlChanged = trimmedURL != appliedLocalBaseURL
         let modelMatchesValidated = selectedBackend == .local
             && backendReady
             && trimmedURL == lastValidatedLocalBaseURL
-            && !localModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && lastValidatedLocalModels.contains(localModel)
+            && !trimmedModel.isEmpty
+            && lastValidatedLocalModels.contains(trimmedModel)
+        localBaseURL = trimmedURL
+        localModel = trimmedModel
+        appliedLocalBaseURL = trimmedURL
+        appliedLocalModel = trimmedModel
+        if urlChanged || !modelMatchesValidated {
+            backendRequestGeneration &+= 1
+        }
         if modelMatchesValidated {
-            showActionFeedback("已切换本地模型")
+            if showFeedback {
+                showActionFeedback("已切换本地模型")
+            }
         } else {
             backendReady = false
             lastValidatedLocalBaseURL = nil
             lastValidatedLocalModels = []
-            showActionFeedback("已更新本地配置，请测试连接")
+            if showFeedback {
+                showActionFeedback("已更新本地配置，请测试连接")
+            }
         }
-        actions.setLocalConfiguration(baseURL: trimmedURL, model: localModel)
+        actions.setLocalConfiguration(baseURL: trimmedURL, model: trimmedModel)
+        return true
     }
 
     public func commitDeepSeekModel() {
@@ -504,11 +631,15 @@ public final class SettingsViewModel {
     // MARK: - Maintenance
 
     public func requestClearCache() {
+        guard !isClearingCache else { return }
         isClearCacheConfirmationPresented = true
     }
 
     public func confirmClearCache() async {
+        guard !isClearingCache else { return }
         isClearCacheConfirmationPresented = false
+        isClearingCache = true
+        defer { isClearingCache = false }
         do {
             try await actions.clearCache()
             showActionFeedback("已清除本地翻译缓存")
@@ -540,6 +671,8 @@ public final class SettingsViewModel {
     }
 
     public func quit() {
+        guard !isQuitting else { return }
+        isQuitting = true
         actions.quit()
     }
 

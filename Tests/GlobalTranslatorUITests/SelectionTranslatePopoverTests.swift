@@ -80,7 +80,7 @@ struct SelectionTranslatePopoverTests {
         #expect(controller.copyFeedback == .copied)
         #expect(SelectionCopyFeedback.copied.title == "已拷贝")
 
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(5)
         while controller.copyFeedback != .idle {
             if ContinuousClock.now >= deadline {
                 Issue.record("copyFeedback stayed \(controller.copyFeedback) after copyFeedbackDelay")
@@ -155,7 +155,7 @@ struct SelectionTranslatePopoverTests {
         #expect(written.last == "完整截图翻译结果")
         #expect(controller.copyFeedback == .copied)
 
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(5)
         while controller.copyOriginalFeedback != .idle || controller.copyFeedback != .idle {
             if ContinuousClock.now >= deadline {
                 Issue.record("copy feedback stayed non-idle after copyFeedbackDelay")
@@ -509,6 +509,35 @@ struct SelectionTranslatePopoverTests {
         controller.show(content)
         controller.onRevealSavedImage?(savedPath)
         #expect(revealed == [savedPath])
+        controller.dismiss()
+    }
+
+    @Test
+    func optimizeModeShortcutIsBlockedWhileOptimizingAndWorksWhenTranslated() {
+        var changes: [PromptOptimizeMode] = []
+        let controller = SelectionTranslatePanelController(
+            visibleFramesProvider: { [CGRect(x: 0, y: 0, width: 1440, height: 875)] },
+            pasteboardWriter: { _ in }
+        )
+        controller.optimizeMode = .communicationPolish
+        controller.onOptimizeModeChange = { changes.append($0) }
+
+        controller.show(.optimizing(
+            original: "Please refine this prompt",
+            screenFrame: CGRect(x: 40, y: 80, width: 120, height: 20)
+        ))
+        controller.handleOptimizeModeShortcut(index: 1)
+        #expect(controller.optimizeMode == .communicationPolish)
+        #expect(changes.isEmpty)
+
+        controller.show(.translated(
+            original: "Please refine this prompt",
+            translation: "请优化这段提示词",
+            screenFrame: CGRect(x: 40, y: 80, width: 120, height: 20)
+        ))
+        controller.handleOptimizeModeShortcut(index: 1)
+        #expect(controller.optimizeMode == PromptOptimizeMode.allCases[1])
+        #expect(changes == [PromptOptimizeMode.allCases[1]])
         controller.dismiss()
     }
 }

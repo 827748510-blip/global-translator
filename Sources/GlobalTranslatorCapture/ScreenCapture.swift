@@ -1,7 +1,78 @@
+import AppKit
 import CoreGraphics
 import Foundation
-import AppKit
+import os
 import ScreenCaptureKit
+
+struct SendableCGImageBox: @unchecked Sendable {
+    let image: CGImage
+}
+
+/// Bounds callback-based ScreenCaptureKit screenshot APIs with cancellation and
+/// timeout protection so a dropped system callback cannot leak continuations.
+enum ScreenshotCaptureTimeout {
+    static let defaultTimeoutSeconds: TimeInterval = 5.0
+
+    private struct GateState<T: Sendable>: Sendable {
+        var continuation: CheckedContinuation<T, Error>?
+        var timer: Task<Void, Never>?
+        var finished = false
+    }
+
+    static func runWithTimeout<T: Sendable>(
+        timeoutSeconds: TimeInterval = defaultTimeoutSeconds,
+        operation: @escaping (@escaping @Sendable (Result<T, Error>) -> Void) -> Void
+    ) async throws -> T {
+        let gate = OSAllocatedUnfairLock(initialState: GateState<T>())
+        let finish: @Sendable (Result<T, Error>) -> Void = { result in
+            let (cont, timer) = gate.withLock { state -> (CheckedContinuation<T, Error>?, Task<Void, Never>?) in
+                guard !state.finished else { return (nil, nil) }
+                state.finished = true
+                let continuation = state.continuation
+                let activeTimer = state.timer
+                state.continuation = nil
+                state.timer = nil
+                return (continuation, activeTimer)
+            }
+            timer?.cancel()
+            cont?.resume(with: result)
+        }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let shouldStart = gate.withLock { state -> Bool in
+                    if state.finished { return false }
+                    state.continuation = continuation
+                    return true
+                }
+                guard shouldStart else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let timer = Task {
+                    do {
+                        try await Task.sleep(for: .seconds(max(timeoutSeconds, 0.05)))
+                    } catch {
+                        return
+                    }
+                    finish(.failure(CaptureError.captureFailed))
+                }
+                let attached = gate.withLock { state -> Bool in
+                    guard !state.finished else { return false }
+                    state.timer = timer
+                    return true
+                }
+                if !attached {
+                    timer.cancel()
+                    return
+                }
+                operation(finish)
+            }
+        } onCancel: {
+            finish(.failure(CancellationError()))
+        }
+    }
+}
 
 public protocol ScreenCaptureProviding: Sendable {
     func capture(window: ActiveWindowDescriptor) async throws -> CGImage
@@ -86,16 +157,15 @@ public final class ScreenCaptureKitWindowCapturer: ScreenCaptureProviding, @unch
         filter: SCContentFilter,
         configuration: SCStreamConfiguration
     ) async throws -> CGImage {
-        try await withCheckedThrowingContinuation { continuation in
-            SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
+        let boxed: SendableCGImageBox = try await ScreenshotCaptureTimeout.runWithTimeout { finish in
+            SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, _ in
                 if let image {
-                    continuation.resume(returning: image)
-                } else if error != nil {
-                    continuation.resume(throwing: CaptureError.captureFailed)
+                    finish(.success(SendableCGImageBox(image: image)))
                 } else {
-                    continuation.resume(throwing: CaptureError.captureFailed)
+                    finish(.failure(CaptureError.captureFailed))
                 }
             }
         }
+        return boxed.image
     }
 }

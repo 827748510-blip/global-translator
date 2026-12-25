@@ -8,8 +8,15 @@ import os
 public protocol PermissionControlling: Sendable {
     var snapshot: PermissionSnapshot { get }
     var privacyURLs: [URL] { get }
+    var isFocusedElementSecureTextField: Bool { get }
     func requestAccessibilityPermission() -> Bool
     func requestScreenCapturePermission() -> Bool
+    func setProtectionStateObserver(_ observer: (@Sendable (PermissionSnapshot) -> Void)?)
+}
+
+public extension PermissionControlling {
+    var isFocusedElementSecureTextField: Bool { false }
+    func setProtectionStateObserver(_ observer: (@Sendable (PermissionSnapshot) -> Void)?) {}
 }
 
 public final class SystemPermissionController: PermissionControlling, @unchecked Sendable {
@@ -19,17 +26,34 @@ public final class SystemPermissionController: PermissionControlling, @unchecked
         var permissionCheckedAt: TimeInterval = -.infinity
         var sessionLocked = false
         var lockCheckedAt: TimeInterval = -.infinity
+        var protectionObserver: (@Sendable (PermissionSnapshot) -> Void)?
     }
 
+    private static let focusedElementTimeoutSeconds: Float = 0.15
+    private static let secureFieldIdentifiers: Set<String> = [
+        "AXSecureTextField",
+        "AXPasswordField"
+    ]
+
     private let snapshotProvider: (@Sendable () -> PermissionSnapshot)?
+    private let focusedSecureFieldProvider: (@Sendable () -> Bool)?
     private let cache = OSAllocatedUnfairLock(initialState: CacheState())
+    private let observerQueue = DispatchQueue(label: "global-translator.permission-protection")
     private let ttl: TimeInterval = 1.0
     private var observerTokens: [NSObjectProtocol] = []
 
     public let privacyURLs: [URL]
 
-    public init(snapshotProvider: (@Sendable () -> PermissionSnapshot)? = nil) {
+    public convenience init(snapshotProvider: (@Sendable () -> PermissionSnapshot)? = nil) {
+        self.init(snapshotProvider: snapshotProvider, focusedSecureFieldProvider: nil)
+    }
+
+    init(
+        snapshotProvider: (@Sendable () -> PermissionSnapshot)?,
+        focusedSecureFieldProvider: (@Sendable () -> Bool)?
+    ) {
         self.snapshotProvider = snapshotProvider
+        self.focusedSecureFieldProvider = focusedSecureFieldProvider
         privacyURLs = [
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -89,9 +113,37 @@ public final class SystemPermissionController: PermissionControlling, @unchecked
         }
     }
 
+    public func setProtectionStateObserver(_ observer: (@Sendable (PermissionSnapshot) -> Void)?) {
+        cache.withLock { state in
+            state.protectionObserver = observer
+        }
+    }
+
+    public var isFocusedElementSecureTextField: Bool {
+        if let focusedSecureFieldProvider {
+            return focusedSecureFieldProvider()
+        }
+        if snapshotProvider != nil {
+            return false
+        }
+        return Self.queryFocusedElementIsSecureTextField()
+    }
+
     public var snapshot: PermissionSnapshot {
         if let snapshotProvider {
-            return snapshotProvider()
+            let base = snapshotProvider()
+            if let focusedSecureFieldProvider {
+                let secure = base.secureInputEnabled || focusedSecureFieldProvider()
+                if secure != base.secureInputEnabled {
+                    return PermissionSnapshot(
+                        accessibilityTrusted: base.accessibilityTrusted,
+                        screenCaptureAuthorized: base.screenCaptureAuthorized,
+                        secureInputEnabled: secure,
+                        sessionLocked: base.sessionLocked
+                    )
+                }
+            }
+            return base
         }
         let now = ProcessInfo.processInfo.systemUptime
         let cached = cache.withLock { state -> (ax: Bool?, sc: Bool?, locked: Bool?) in
@@ -119,11 +171,12 @@ public final class SystemPermissionController: PermissionControlling, @unchecked
                 }
             }
         }
-        // Always check secure input live with zero caching.
+        // Always check secure input and focused secure text field live with zero caching.
+        let secureInput = IsSecureEventInputEnabled() || isFocusedElementSecureTextField
         return PermissionSnapshot(
             accessibilityTrusted: ax,
             screenCaptureAuthorized: sc,
-            secureInputEnabled: IsSecureEventInputEnabled(),
+            secureInputEnabled: secureInput,
             sessionLocked: locked
         )
     }
@@ -146,12 +199,81 @@ public final class SystemPermissionController: PermissionControlling, @unchecked
         }
     }
 
-    private func setSessionLocked(_ locked: Bool) {
+    func setSessionLocked(_ locked: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        cache.withLock { state in
+        let observer = cache.withLock { state -> (@Sendable (PermissionSnapshot) -> Void)? in
             state.sessionLocked = locked
             state.lockCheckedAt = now
+            return state.protectionObserver
         }
+        guard let observer else { return }
+        let currentSnapshot = snapshotForLockTransition(locked)
+        observerQueue.async {
+            observer(currentSnapshot)
+        }
+    }
+
+    private func snapshotForLockTransition(_ locked: Bool) -> PermissionSnapshot {
+        if let snapshotProvider {
+            let base = snapshotProvider()
+            let secure = base.secureInputEnabled || (focusedSecureFieldProvider?() ?? false)
+            return PermissionSnapshot(
+                accessibilityTrusted: base.accessibilityTrusted,
+                screenCaptureAuthorized: base.screenCaptureAuthorized,
+                secureInputEnabled: secure,
+                sessionLocked: locked
+            )
+        }
+        let current = snapshot
+        if current.sessionLocked == locked {
+            return current
+        }
+        return PermissionSnapshot(
+            accessibilityTrusted: current.accessibilityTrusted,
+            screenCaptureAuthorized: current.screenCaptureAuthorized,
+            secureInputEnabled: current.secureInputEnabled,
+            sessionLocked: locked
+        )
+    }
+
+    static func isSecureTextField(role: String?, subrole: String?) -> Bool {
+        if let role, secureFieldIdentifiers.contains(role) {
+            return true
+        }
+        if let subrole, secureFieldIdentifiers.contains(subrole) {
+            return true
+        }
+        return false
+    }
+
+    private static func queryFocusedElementIsSecureTextField() -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, focusedElementTimeoutSeconds)
+        var focusedValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedValue
+        ) == .success,
+              let focusedValue,
+              CFGetTypeID(focusedValue) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let element = unsafeDowncast(focusedValue, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(element, focusedElementTimeoutSeconds)
+        var roleValue: CFTypeRef?
+        let role: String? = AXUIElementCopyAttributeValue(
+            element,
+            kAXRoleAttribute as CFString,
+            &roleValue
+        ) == .success ? (roleValue as? String) : nil
+        var subroleValue: CFTypeRef?
+        let subrole: String? = AXUIElementCopyAttributeValue(
+            element,
+            kAXSubroleAttribute as CFString,
+            &subroleValue
+        ) == .success ? (subroleValue as? String) : nil
+        return isSecureTextField(role: role, subrole: subrole)
     }
 
     private static func isSessionLocked() -> Bool {

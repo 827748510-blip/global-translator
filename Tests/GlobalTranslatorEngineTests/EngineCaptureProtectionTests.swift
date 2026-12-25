@@ -6,8 +6,8 @@ import GlobalTranslatorEngine
 
 struct EngineCaptureProtectionTests {
     @Test(arguments: [CaptureSource.accessibility, .visionOCR])
-    func protectedSnapshotNeverReachesTextOrVisionBackend(source: CaptureSource) async throws {
-        let backend = VisionRecordingBackend(kind: .deepSeekCloud)
+    func protectedSnapshotNeverReachesBackend(source: CaptureSource) async throws {
+        let backend = CountingTextBackend(kind: .deepSeekCloud)
         let permissions = SystemPermissionController(snapshotProvider: {
             PermissionSnapshot(accessibilityTrusted: true, screenCaptureAuthorized: true, secureInputEnabled: true, sessionLocked: false)
         })
@@ -18,13 +18,12 @@ struct EngineCaptureProtectionTests {
             _ = try await coordinator.translate(snapshot: snapshot, backend: .deepSeekCloud, modelIdentifier: "test", visionFallbackEnabled: true)
         }
         #expect(await backend.textRequestCount == 0)
-        #expect(await backend.visionRequests.isEmpty)
     }
 
     @Test(arguments: [true, false])
     func protectionChangingAfterFirstBatchStopsRemainingRequests(secureInput: Bool) async throws {
         let state = EngineReadinessPermissions()
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             state.set(PermissionSnapshot(accessibilityTrusted: true, screenCaptureAuthorized: true, secureInputEnabled: secureInput, sessionLocked: !secureInput))
             return TranslationResult(windowRevision: request.windowRevision, translations: request.items.map {
                 Translation(segmentId: $0.id, simplifiedChineseText: "样例")
@@ -42,7 +41,7 @@ struct EngineCaptureProtectionTests {
 
     @Test
     func includeIneligibleTextStillSendsTechnicalTokenPhraseToTheModel() async throws {
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             TranslationResult(windowRevision: request.windowRevision, translations: request.items.map {
                 Translation(segmentId: $0.id, simplifiedChineseText: "样例")
             })
@@ -71,14 +70,14 @@ struct EngineCaptureProtectionTests {
     }
 
     @Test
-    func pageTextSnapshotIgnoresSecureInputAndMissingWindowPermissions() async throws {
-        let backend = VisionRecordingBackend(kind: .local)
+    func pageTextSnapshotAllowsMissingWindowPermissionsWhenUnprotected() async throws {
+        let backend = CountingTextBackend(kind: .local)
         let permissions = SystemPermissionController(snapshotProvider: {
             PermissionSnapshot(
                 accessibilityTrusted: false,
                 screenCaptureAuthorized: false,
-                secureInputEnabled: true,
-                sessionLocked: true
+                secureInputEnabled: false,
+                sessionLocked: false
             )
         })
         let coordinator = TranslationCoordinator(backends: [backend], permissions: permissions)
@@ -94,9 +93,35 @@ struct EngineCaptureProtectionTests {
         #expect(await backend.textRequestCount == 1)
     }
 
+    @Test(arguments: [true, false])
+    func pageTextSnapshotBlocksSecureInputAndSessionLock(secureInput: Bool) async {
+        let backend = CountingTextBackend(kind: .local)
+        let permissions = SystemPermissionController(snapshotProvider: {
+            PermissionSnapshot(
+                accessibilityTrusted: true,
+                screenCaptureAuthorized: true,
+                secureInputEnabled: secureInput,
+                sessionLocked: !secureInput
+            )
+        })
+        let coordinator = TranslationCoordinator(backends: [backend], permissions: permissions)
+        let snapshot = makeSnapshot(
+            regions: [makeRegion(text: "Hello from the page")],
+            revision: 0,
+            source: .pageText
+        )
+        await #expect(throws: CaptureError.protected(secureInput ? .secureInput : .sessionLocked)) {
+            _ = try await coordinator.translate(
+                snapshot: snapshot, backend: .local, modelIdentifier: "test", visionFallbackEnabled: false
+            )
+        }
+        #expect(await backend.textRequestCount == 0)
+        #expect(await coordinator.state == .listening)
+    }
+
     @Test
     func revokedSourcePermissionPreventsModelRequestEvenIfOtherPermissionRemains() async {
-        let backend = VisionRecordingBackend(kind: .local)
+        let backend = CountingTextBackend(kind: .local)
         let permissions = SystemPermissionController(snapshotProvider: {
             PermissionSnapshot(accessibilityTrusted: false, screenCaptureAuthorized: true, secureInputEnabled: false, sessionLocked: false)
         })

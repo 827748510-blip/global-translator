@@ -131,6 +131,56 @@ private final class SessionDelegateProxy: NSObject, URLSessionDataDelegate, @unc
     }
 }
 
+/// Rejects all HTTP redirects on loopback URLSessions so local probes cannot
+/// be bounced to remote or unintended hosts.
+public final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    public override init() {
+        super.init()
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @Sendable @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// Shared factory for loopback-only `URLSession` instances: disables cookies,
+/// system HTTP/SOCKS/PAC proxies (`connectionProxyDictionary = [:]`), and HTTP
+/// redirects.
+public enum LoopbackURLSessionFactory {
+    public static func makeConfiguration(
+        requestTimeout: TimeInterval = 5,
+        resourceTimeout: TimeInterval = 15
+    ) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        return config
+    }
+
+    public static func makeSession(
+        requestTimeout: TimeInterval = 5,
+        resourceTimeout: TimeInterval = 15
+    ) -> URLSession {
+        URLSession(
+            configuration: makeConfiguration(
+                requestTimeout: requestTimeout,
+                resourceTimeout: resourceTimeout
+            ),
+            delegate: NoRedirectSessionDelegate(),
+            delegateQueue: nil
+        )
+    }
+}
+
 public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
     private final class PendingTask {
         var response: HTTPURLResponse?
@@ -153,10 +203,16 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var pending: [Int: PendingTask] = [:]
+    private var pending: [ObjectIdentifier: PendingTask] = [:]
     public let maximumResponseBytes: Int
     private let delegateProxy: SessionDelegateProxy
     private let session: URLSession
+    private let loopbackSession: URLSession
+
+    public static func isLoopbackURL(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
 
     public init(
         configuration: URLSessionConfiguration = .ephemeral,
@@ -172,25 +228,39 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
         // `stream` is false; pass higher values for that TTFB.
         configured.timeoutIntervalForRequest = min(max(requestTimeout, 1), 180)
         configured.timeoutIntervalForResource = min(max(resourceTimeout, 1), 300)
+        let loopbackConfig = (configured.copy() as? URLSessionConfiguration) ?? .ephemeral
+        loopbackConfig.httpShouldSetCookies = false
+        loopbackConfig.httpCookieStorage = nil
+        loopbackConfig.connectionProxyDictionary = [:]
+        loopbackConfig.timeoutIntervalForRequest = configured.timeoutIntervalForRequest
+        loopbackConfig.timeoutIntervalForResource = configured.timeoutIntervalForResource
         self.maximumResponseBytes = max(0, maximumResponseBytes)
         let proxy = SessionDelegateProxy()
         self.delegateProxy = proxy
         self.session = URLSession(configuration: configured, delegate: proxy, delegateQueue: nil)
+        self.loopbackSession = URLSession(configuration: loopbackConfig, delegate: proxy, delegateQueue: nil)
         proxy.owner = self
+    }
+
+    var loopbackProxyDictionary: [AnyHashable: Any]? {
+        loopbackSession.configuration.connectionProxyDictionary
     }
 
     deinit {
         session.finishTasksAndInvalidate()
+        loopbackSession.finishTasksAndInvalidate()
     }
 
     public func send(_ request: URLRequest) async throws -> HTTPResponse {
-        let task = session.dataTask(with: request)
+        let targetSession = Self.isLoopbackURL(request.url) ? loopbackSession : session
+        let task = targetSession.dataTask(with: request)
+        let taskKey = ObjectIdentifier(task)
         let cancellation = RequestCancellation()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPResponse, Error>) in
                 lock.lock()
-                pending[task.taskIdentifier] = PendingTask(
+                pending[taskKey] = PendingTask(
                     continuation: continuation,
                     maximumResponseBytes: maximumResponseBytes
                 )
@@ -206,7 +276,9 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
         _ request: URLRequest,
         onChunk: @escaping @Sendable (Data) async -> Void
     ) async throws -> HTTPResponse {
-        let task = session.dataTask(with: request)
+        let targetSession = Self.isLoopbackURL(request.url) ? loopbackSession : session
+        let task = targetSession.dataTask(with: request)
+        let taskKey = ObjectIdentifier(task)
         let cancellation = RequestCancellation()
         let (stream, streamContinuation) = AsyncStream<Data>.makeStream()
         let consumer = Task {
@@ -219,7 +291,7 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
                 try Task.checkCancellation()
                 return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPResponse, Error>) in
                     lock.lock()
-                    pending[task.taskIdentifier] = PendingTask(
+                    pending[taskKey] = PendingTask(
                         continuation: continuation,
                         maximumResponseBytes: maximumResponseBytes,
                         streamContinuation: streamContinuation
@@ -244,8 +316,9 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
         didReceive response: URLResponse,
         completionHandler: @Sendable @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        let taskKey = ObjectIdentifier(dataTask)
         lock.lock()
-        if let state = pending[dataTask.taskIdentifier] {
+        if let state = pending[taskKey] {
             state.response = response as? HTTPURLResponse
             if state.streamContinuation == nil {
                 state.body.reserveCapacity(response.expectedContentLength)
@@ -259,10 +332,11 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
+        let taskKey = ObjectIdentifier(dataTask)
         var responseTooLarge = false
         var streamToYield: AsyncStream<Data>.Continuation?
         lock.lock()
-        if let state = pending[dataTask.taskIdentifier] {
+        if let state = pending[taskKey] {
             if let streamContinuation = state.streamContinuation,
                let statusCode = state.response?.statusCode,
                (200..<300).contains(statusCode) {
@@ -297,8 +371,9 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
         newRequest request: URLRequest,
         completionHandler: @Sendable @escaping (URLRequest?) -> Void
     ) {
+        let taskKey = ObjectIdentifier(task)
         lock.lock()
-        pending[task.taskIdentifier]?.redirectRejected = true
+        pending[taskKey]?.redirectRejected = true
         lock.unlock()
         completionHandler(nil)
     }
@@ -307,8 +382,9 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        let taskKey = ObjectIdentifier(task)
         lock.lock()
-        let state = pending.removeValue(forKey: task.taskIdentifier)
+        let state = pending.removeValue(forKey: taskKey)
         lock.unlock()
         guard let state else { return }
         state.streamContinuation?.finish()

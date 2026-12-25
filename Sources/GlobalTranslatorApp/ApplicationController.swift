@@ -31,7 +31,10 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
     var automaticRequestToken: UInt64 = 0
     var automaticEnablePending = false
     var backendHealthToken: UInt64 = 0
+    var backendRequestGeneration: UInt64 = 0
     var permissionRefreshToken: UInt64 = 0
+    var bridgeCacheRevision: Int = 1
+    public internal(set) var isQuitting = false
     var configurationLoadFailed = false
     var backendRefreshTask: Task<Void, Never>?
     var automaticEnableTask: Task<Void, Never>?
@@ -50,7 +53,17 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
     var applicationPicker: NSOpenPanel?
     var screenshotDirectoryPicker: NSOpenPanel?
     var bridgeServer: ExtensionBridgeServer?
+    var extensionBridgePort: UInt16 = ExtensionBridgeServer.defaultPort
     var videoASR: VideoAudioASRController?
+    var lastExternalActiveBundleID: String?
+    var lastExternalActiveAppName: String?
+    private var workspaceActivationObserver: NSObjectProtocol?
+    var revealLogFilesInFinder: ([URL]) -> Void = { urls in
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+    var openLogDirectoryInFinder: (URL) -> Bool = { url in
+        NSWorkspace.shared.open(url)
+    }
     private var applicationDisplayNameCache: [String: String] = [:]
 
     public init(
@@ -74,7 +87,34 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         overlay = components.overlayFactory()
         wireOverlayHoverSuppression()
         started = true
+        isQuitting = false
+        viewModel.isQuitting = false
+        viewModel.isVerifyingAutomaticTranslation = false
         configurationLoadFailed = false
+        persistence.onWriteError = { [weak self] _ in
+            guard let self, self.started else { return }
+            self.components.logger.event("config_save_failed", fields: ["status": "write_failure"])
+            self.viewModel.showActionFeedback("配置保存失败，请检查磁盘空间或文件权限")
+        }
+        permissionController.setProtectionStateObserver { [weak self] _ in
+            Task { @MainActor in
+                self?.handleRealTimeProtectionChange()
+            }
+        }
+        recordExternalActiveApplication(NSWorkspace.shared.frontmostApplication)
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundleID = app?.bundleIdentifier
+            let displayName = app?.localizedName
+            let pid = app?.processIdentifier
+            MainActor.assumeIsolated {
+                self?.recordExternalActiveApplication(bundleID: bundleID, displayName: displayName, pid: pid)
+            }
+        }
         do {
             let loaded = try await persistence.load()
             guard Self.isUsable(loaded) else { throw ConfigStoreError.invalidData }
@@ -122,11 +162,19 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         guard started else { return }
         started = false
         settingsRequested = false
+        permissionController.setProtectionStateObserver(nil)
+        if let workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
+            self.workspaceActivationObserver = nil
+        }
+        lastExternalActiveBundleID = nil
+        lastExternalActiveAppName = nil
         applicationPicker?.cancel(nil)
         applicationPicker = nil
         screenshotDirectoryPicker?.cancel(nil)
         screenshotDirectoryPicker = nil
         backendHealthToken &+= 1
+        backendRequestGeneration &+= 1
         automaticRequestToken &+= 1
         permissionRefreshToken &+= 1
         automaticEnablePending = false
@@ -143,6 +191,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         permissionRefreshTask?.cancel()
         permissionRefreshTask = nil
         viewModel.isAutomaticTranslationEnabled = false
+        viewModel.isVerifyingAutomaticTranslation = false
         callbackBox?.callback = nil
         callbackBox = nil
         session?.stop()
@@ -165,12 +214,40 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         } catch {
             components.logger.event("config_flush_failed", fields: ["status": "write_failure"])
         }
+        persistence.onWriteError = nil
+    }
+
+    func handleRealTimeProtectionChange() {
+        guard started else { return }
+        refreshPermissions()
+    }
+
+    func recordExternalActiveApplication(_ application: NSRunningApplication?) {
+        recordExternalActiveApplication(
+            bundleID: application?.bundleIdentifier,
+            displayName: application?.localizedName,
+            pid: application?.processIdentifier
+        )
+    }
+
+    func recordExternalActiveApplication(bundleID: String?, displayName: String?, pid: pid_t?) {
+        guard let bundleID,
+              Self.isSafeBundleIdentifier(bundleID),
+              pid != getpid(),
+              bundleID != Bundle.main.bundleIdentifier,
+              bundleID != "com.maodashu.global-translator" else { return }
+        lastExternalActiveBundleID = bundleID
+        lastExternalActiveAppName = displayName
     }
 
     func pushConfigurationState() {
         viewModel.selectedBackend = configuration.backend
         viewModel.localBaseURL = configuration.localBaseURL.absoluteString
         viewModel.localModel = configuration.localModel
+        viewModel.syncAppliedLocalConfiguration(
+            baseURL: configuration.localBaseURL.absoluteString,
+            model: configuration.localModel
+        )
         viewModel.translatedApplications = configuration.translatedBundleIDs.map { id in
             TranslatedApplication(bundleIdentifier: id, displayName: resolvedDisplayName(for: id))
         }
@@ -285,6 +362,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
             ownBundleIdentifiers: own,
             shouldSuppressPointer: { [weak self] in
                 self?.screenshotTranslate?.isSelectingRegion == true
+                    || self?.screenshotTranslate?.isTranslatedImageVisible == true
             }
         )
         selectionTranslate = controller
@@ -317,14 +395,19 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
                 _ = self?.components.permissionController.requestScreenCapturePermission()
                 self?.refreshPermissions()
             },
-            shortcut: configuration.screenshotTranslateHotkey
+            shortcut: configuration.screenshotTranslateHotkey,
+            translatedImagePresenter: components.screenshotTranslatedImagePresenterFactory()
         )
         screenshotTranslate = controller
         controller.setBackend(configuration.backend)
+        controller.setOptimizeMode(configuration.promptOptimizeMode)
         controller.setAutoCopy(configuration.autoCopyScreenshotTranslation)
         controller.setSaveImage(configuration.saveScreenshotImage)
         controller.setCopyImage(configuration.copyScreenshotImage)
         controller.setSaveDirectory(configuration.screenshotSaveDirectory)
+        controller.onOptimizeModeChange = { [weak self] mode in
+            self?.setPromptOptimizeMode(mode)
+        }
         controller.onOpenSettings = { [weak self] in
             let missingPermission = !(self?.components.permissionController.snapshot.screenCaptureAuthorized ?? true)
             self?.openSettingsForRecovery(preferPermissions: missingPermission)
@@ -406,6 +489,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         if statusItem?.isDropdownVisible == true { return true }
         if selectionTranslate?.isPopoverVisible == true { return true }
         if screenshotTranslate?.isPopoverVisible == true { return true }
+        if screenshotTranslate?.isTranslatedImageVisible == true { return true }
         return false
     }
 
@@ -420,7 +504,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         showSettings()
     }
 
-    private func resolvedDisplayName(for bundleID: String) -> String {
+    func resolvedDisplayName(for bundleID: String) -> String {
         if let cached = applicationDisplayNameCache[bundleID] {
             return cached
         }
@@ -435,6 +519,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
     /// and backend reconfiguration need no server restart.
     private func startExtensionBridge() {
         let server = ExtensionBridgeServer(
+            port: extensionBridgePort,
             logger: components.logger,
             videoTranslateEnabled: { [weak self] in
                 self?.configuration.videoTranslateEnabled == true
@@ -462,6 +547,13 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
             },
             videoASRSetNeeded: { [weak self] needed in
                 self?.videoASR?.setCaptionsNeeded(needed)
+            },
+            cacheRevision: { [weak self] in
+                self?.bridgeCacheRevision ?? 1
+            },
+            onStartFailure: { [weak self] _ in
+                guard let self, self.started else { return }
+                self.viewModel.showActionFeedback("浏览器扩展桥启动失败，端口可能被占用")
             },
             scopedHandler: { [weak self] texts, sourceLanguage, pageOrigin in
                 guard let session = self?.session else { throw ExtensionBridgeError.translatorUnavailable }
@@ -641,6 +733,12 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         case .healthy:
             viewModel.backendReady = true
             viewModel.healthMessage = health.message
+            if configuration.backend == .local {
+                viewModel.recordValidatedLocalEndpoint(
+                    baseURL: configuration.localBaseURL.absoluteString,
+                    models: supportedModels
+                )
+            }
         case .modelUnavailable where cloudModelReady:
             viewModel.backendReady = true
             viewModel.healthMessage = "DeepSeek 后端已就绪"
@@ -686,6 +784,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
     }
 
     func maybeStartPersistedSession() {
+        viewModel.isVerifyingAutomaticTranslation = false
         guard configuration.autoTranslateEnabled else {
             session?.setBridgeActive(false)
             applyStatus(.off)

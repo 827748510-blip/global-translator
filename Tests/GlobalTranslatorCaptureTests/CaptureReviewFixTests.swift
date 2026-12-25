@@ -90,7 +90,6 @@ struct CaptureReviewFixTests {
 
         #expect(ocrSnapshot.capturedImage === image)
         #expect(ocrSnapshot.window.capturedImage === image)
-        #expect(pipeline.prepareCloudCrops(snapshot: ocrSnapshot).count == 1)
 
         let axSnapshot = CaptureSnapshot(window: CapturedWindow(
             descriptor: descriptor,
@@ -98,7 +97,6 @@ struct CaptureReviewFixTests {
             source: .accessibility
         ))
         #expect(axSnapshot.capturedImage == nil)
-        #expect(pipeline.prepareCloudCrops(snapshot: axSnapshot).isEmpty)
     }
 
     @Test

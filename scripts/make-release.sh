@@ -85,7 +85,8 @@ GUIDE
 
 mkdir -p "$dist"
 rm -f "$dist/$zip_name" "$dist/$zip_name.sha256"
-ditto -c -k --sequesterRsrc --keepParent "$stage" "$dist/$zip_name"
+find "$stage" -name '.DS_Store' -delete
+COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$stage" "$dist/$zip_name"
 
 # Checksums are generated from inside dist so the file holds bare names.
 ( cd "$dist" && shasum -a 256 "$zip_name" > "$zip_name.sha256" )
@@ -102,16 +103,37 @@ if [[ -f "$project_dir/extension/manifest.json" ]]; then
     ext_stage="$dist/stage/$ext_name"
     ext_zip="${ext_name}.zip"
     mkdir -p "$ext_stage"
-    for f in "$project_dir"/extension/*; do
-        base=$(basename "$f")
-        case "$base" in
-            *.test.js|fixtures|.DS_Store) continue ;;
-        esac
-        cp -R "$f" "$ext_stage/$base"
+    ext_whitelist=(
+        "manifest.json"
+        "background.js"
+        "bridge-queue.js"
+        "content.js"
+        "popup.html"
+        "popup.js"
+        "subtitle-cues.js"
+        "text-filter.js"
+        "video-asr.js"
+        "video-translate.js"
+        "youtube-captions.js"
+        "youtube-captions-page.js"
+        "icons/icon16.png"
+        "icons/icon32.png"
+        "icons/icon48.png"
+        "icons/icon128.png"
+    )
+    for rel in "${ext_whitelist[@]}"; do
+        src="$project_dir/extension/$rel"
+        if [[ ! -f "$src" ]]; then
+            echo "错误：扩展发行白名单缺少必需文件：$rel" >&2
+            exit 1
+        fi
+        mkdir -p "$ext_stage/$(dirname "$rel")"
+        cp "$src" "$ext_stage/$rel"
     done
     cp "$project_dir/LICENSE" "$ext_stage/LICENSE"
+    find "$ext_stage" -name '.DS_Store' -delete
     rm -f "$dist/$ext_zip" "$dist/$ext_zip.sha256"
-    ditto -c -k --sequesterRsrc --keepParent "$ext_stage" "$dist/$ext_zip"
+    COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$ext_stage" "$dist/$ext_zip"
     ( cd "$dist" && shasum -a 256 "$ext_zip" > "$ext_zip.sha256" )
     ext_size=$(du -h "$dist/$ext_zip" | cut -f1)
     echo "浏览器扩展包：$dist/$ext_zip  大小：$ext_size"

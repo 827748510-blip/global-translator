@@ -52,6 +52,7 @@ public enum ScreenshotWindowDetector {
     ) -> [ScreenshotWindowCandidate] {
         var candidates: [ScreenshotWindowCandidate] = []
         candidates.reserveCapacity(windows.count)
+        var bundleIDByPID: [Int32: String?] = [:]
 
         for info in windows {
             guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
@@ -67,7 +68,15 @@ public enum ScreenshotWindowDetector {
                ignoredOwnerNames.contains(ownerName) {
                 continue
             }
-            if let bundleID = bundleIdentifierForPID(ownerPID),
+            let bundleID: String?
+            if let cached = bundleIDByPID[ownerPID] {
+                bundleID = cached
+            } else {
+                let resolved = bundleIdentifierForPID(ownerPID)
+                bundleIDByPID[ownerPID] = resolved
+                bundleID = resolved
+            }
+            if let bundleID,
                ignoredBundleIdentifiers.contains(bundleID) {
                 continue
             }

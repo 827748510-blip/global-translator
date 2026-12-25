@@ -56,9 +56,15 @@ public struct RuntimePaths: Equatable, Sendable {
         guard normalized.pathComponents.allSatisfy({ $0 != ".." }) else {
             throw RuntimeError.invalidPath
         }
-        let resolved = normalized.resolvingSymlinksInPath()
-        if FileManager.default.fileExists(atPath: normalized.path), resolved.path != normalized.path {
-            throw RuntimeError.invalidPath
+        var rootStat = stat()
+        if Darwin.lstat(normalized.path, &rootStat) == 0 {
+            if (rootStat.st_mode & S_IFMT) == S_IFLNK {
+                throw RuntimeError.invalidPath
+            }
+            let resolved = normalized.resolvingSymlinksInPath()
+            if resolved.path != normalized.path {
+                throw RuntimeError.invalidPath
+            }
         }
         self.init(root: normalized)
     }
@@ -81,27 +87,68 @@ public struct RuntimePaths: Equatable, Sendable {
 
     public func prepareDirectories() throws {
         let manager = FileManager.default
+        let managedDirectories = [applicationSupportDirectory, runtimeDirectory, logsDirectory]
         do {
-            if manager.fileExists(atPath: runtimeDirectory.path), isSymlink(runtimeDirectory.path) {
-                throw RuntimeError.invalidPath
+            // Check with lstat directly (never fileExists first) so dangling symlinks cannot bypass validation.
+            for directory in managedDirectories {
+                var st = stat()
+                if Darwin.lstat(directory.path, &st) == 0 {
+                    guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                        throw RuntimeError.invalidPath
+                    }
+                } else if errno != ENOENT {
+                    throw RuntimeError.ioFailure
+                }
             }
-            if manager.fileExists(atPath: logsDirectory.path), isSymlink(logsDirectory.path) {
-                throw RuntimeError.invalidPath
+            for directory in managedDirectories {
+                try manager.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: NSNumber(value: 0o700)]
+                )
             }
-            try manager.createDirectory(at: applicationSupportDirectory, withIntermediateDirectories: true)
-            try manager.createDirectory(at: runtimeDirectory, withIntermediateDirectories: true)
-            try manager.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
-            for directory in [applicationSupportDirectory, runtimeDirectory, logsDirectory] {
-                try manager.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: directory.path)
-            }
-            if !manager.fileExists(atPath: logURL.path) {
-                manager.createFile(atPath: logURL.path, contents: Data())
-            }
-            for file in [configURL, pidURL, logURL] where manager.fileExists(atPath: file.path) {
-                guard !isSymlink(file.path) else {
+            for directory in managedDirectories {
+                var st = stat()
+                guard Darwin.lstat(directory.path, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFDIR else {
                     throw RuntimeError.invalidPath
                 }
-                try manager.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: file.path)
+                try manager.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: directory.path)
+            }
+            for file in [configURL, pidURL, logURL] {
+                var st = stat()
+                if Darwin.lstat(file.path, &st) == 0 {
+                    guard (st.st_mode & S_IFMT) == S_IFREG else {
+                        throw RuntimeError.invalidPath
+                    }
+                    try manager.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: file.path)
+                } else if errno != ENOENT {
+                    throw RuntimeError.ioFailure
+                }
+            }
+            var logStat = stat()
+            if Darwin.lstat(logURL.path, &logStat) != 0 {
+                guard errno == ENOENT else {
+                    throw RuntimeError.ioFailure
+                }
+                let fd = Darwin.open(
+                    logURL.path,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    mode_t(0o600)
+                )
+                if fd >= 0 {
+                    _ = Darwin.fchmod(fd, mode_t(0o600))
+                    _ = Darwin.close(fd)
+                } else if errno == EEXIST {
+                    var racedStat = stat()
+                    guard Darwin.lstat(logURL.path, &racedStat) == 0,
+                          (racedStat.st_mode & S_IFMT) == S_IFREG else {
+                        throw RuntimeError.invalidPath
+                    }
+                    try manager.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: logURL.path)
+                } else {
+                    throw RuntimeError.ioFailure
+                }
             }
         } catch let error as RuntimeError {
             throw error
@@ -137,13 +184,5 @@ public struct RuntimePaths: Equatable, Sendable {
         self.logURL = logsDirectory.standardizedFileURL.appendingPathComponent("runtime.log", isDirectory: false)
         self.recommendedBinaryURL = recommendedBinaryURL.standardizedFileURL
         self.usesOverrideRoot = usesOverrideRoot
-    }
-
-    private func isSymlink(_ path: String) -> Bool {
-        var information = stat()
-        guard Darwin.lstat(path, &information) == 0 else {
-            return false
-        }
-        return (information.st_mode & S_IFMT) == S_IFLNK
     }
 }

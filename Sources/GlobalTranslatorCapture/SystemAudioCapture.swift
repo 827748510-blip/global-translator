@@ -67,7 +67,10 @@ public final class ScreenCaptureKitSystemAudioCapturer: NSObject, SystemAudioCap
             guard !postSnapshot.sessionLocked, !postSnapshot.secureInputEnabled else {
                 throw SystemAudioCaptureError.unavailable
             }
-            guard let filter = Self.windowFilter(window, content: content) else {
+            guard let primaryDisplayFrame = await MainActor.run(body: { NSScreen.screens.first?.frame }) else {
+                throw SystemAudioCaptureError.unavailable
+            }
+            guard let filter = Self.windowFilter(window, content: content, primaryDisplayFrame: primaryDisplayFrame) else {
                 throw SystemAudioCaptureError.unavailable
             }
             try await startStream(filter: filter, target: "window", token: token)
@@ -146,25 +149,21 @@ public final class ScreenCaptureKitSystemAudioCapturer: NSObject, SystemAudioCap
         }
     }
 
-    private static func windowFilter(_ descriptor: ActiveWindowDescriptor, content: SCShareableContent) -> SCContentFilter? {
-        guard let screen = NSScreen.screens.first else { return nil }
+    private static func windowFilter(
+        _ descriptor: ActiveWindowDescriptor,
+        content: SCShareableContent,
+        primaryDisplayFrame: CGRect
+    ) -> SCContentFilter? {
         guard let window = content.windows.first(where: {
             ScreenCaptureKitWindowCapturer.matches(
                 candidateProcessID: Int32($0.owningApplication?.processID ?? -1),
                 candidateWindowID: $0.windowID,
                 candidateFrame: $0.frame,
                 descriptor: descriptor,
-                primaryDisplayFrame: screen.frame
+                primaryDisplayFrame: primaryDisplayFrame
             )
         }) else { return nil }
         return SCContentFilter(desktopIndependentWindow: window)
-    }
-
-    private static func displayFilter(_ content: SCShareableContent) -> SCContentFilter? {
-        guard let display = content.displays.first else { return nil }
-        let ownPID = pid_t(ProcessInfo.processInfo.processIdentifier)
-        let ownApps = content.applications.filter { $0.processID == ownPID }
-        return SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
     }
 
     static func pcm16Mono16k(from sampleBuffer: CMSampleBuffer) -> [Int16]? {

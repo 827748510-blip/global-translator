@@ -142,6 +142,28 @@ struct VisionOCRTests {
         #expect(joined.contains("自动化"))
         #expect(joined.contains("Connect an account"))
     }
+
+    @Test
+    func visionANEErrorClassifierMatchesOnlyE5RTOrANEFailures() {
+        let e5rtError = NSError(
+            domain: "com.apple.e5rt",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "Failed to compile E5RT bundle"]
+        )
+        let espressoError = NSError(
+            domain: "VNErrorDomain",
+            code: 9,
+            userInfo: [NSLocalizedDescriptionKey: "Could not create espresso context for ANE"]
+        )
+        let genericError = NSError(
+            domain: "VNErrorDomain",
+            code: 11,
+            userInfo: [NSLocalizedDescriptionKey: "Image dimensions are invalid"]
+        )
+        #expect(VisionFrameworkRecognizer.isE5RTOrANEError(e5rtError))
+        #expect(VisionFrameworkRecognizer.isE5RTOrANEError(espressoError))
+        #expect(!VisionFrameworkRecognizer.isE5RTOrANEError(genericError))
+    }
 }
 
 actor RecordingVisionRecognizer: VisionTextRecognizing {

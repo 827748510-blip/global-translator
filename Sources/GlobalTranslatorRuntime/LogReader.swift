@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 public struct RuntimeLogReader: Sendable {
     public let url: URL
@@ -118,5 +119,111 @@ public struct RuntimeLogReader: Sendable {
             return false
         }
         return (information.st_mode & S_IFMT) == S_IFREG
+    }
+}
+
+/// Incrementally tails a regular log file using `FileHandle` + `seek(toOffset:)`,
+/// automatically handling file truncation and inode replacement across log rotation.
+public final class RuntimeLogFollower: @unchecked Sendable {
+    private struct State: @unchecked Sendable {
+        var handle: FileHandle?
+        var inode: ino_t?
+        var device: dev_t?
+        var offset: UInt64 = 0
+    }
+
+    public let url: URL
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    public init(url: URL) {
+        self.url = url
+    }
+
+    deinit {
+        close()
+    }
+
+    public func close() {
+        let handle = state.withLock { current -> FileHandle? in
+            let existing = current.handle
+            current.handle = nil
+            current.inode = nil
+            current.device = nil
+            current.offset = 0
+            return existing
+        }
+        try? handle?.close()
+    }
+
+    public func readNextChunk() throws -> String? {
+        let collected: Data = try state.withLock { current in
+            var pathStat = stat()
+            guard Darwin.lstat(url.path, &pathStat) == 0,
+                  (pathStat.st_mode & S_IFMT) == S_IFREG else {
+                try? current.handle?.close()
+                current.handle = nil
+                current.inode = nil
+                current.device = nil
+                current.offset = 0
+                return Data()
+            }
+
+            var output = Data()
+            let rotated = current.handle != nil
+                && (current.inode != pathStat.st_ino || current.device != pathStat.st_dev)
+            if rotated, let previous = current.handle {
+                output.append(try Self.readRemaining(from: previous, offset: &current.offset))
+                try? previous.close()
+                current.handle = nil
+                current.inode = nil
+                current.device = nil
+                current.offset = 0
+            }
+
+            if current.handle == nil {
+                let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else {
+                    return output
+                }
+                var fdStat = stat()
+                guard Darwin.fstat(fd, &fdStat) == 0,
+                      (fdStat.st_mode & S_IFMT) == S_IFREG else {
+                    _ = Darwin.close(fd)
+                    return output
+                }
+                current.handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                current.inode = fdStat.st_ino
+                current.device = fdStat.st_dev
+                current.offset = 0
+            }
+
+            if let handle = current.handle {
+                output.append(try Self.readRemaining(from: handle, offset: &current.offset))
+            }
+            return output
+        }
+        guard !collected.isEmpty else { return nil }
+        return RuntimeRedactor.redact(String(decoding: collected, as: UTF8.self))
+    }
+
+    private static func readRemaining(from handle: FileHandle, offset: inout UInt64) throws -> Data {
+        var fdStat = stat()
+        guard Darwin.fstat(handle.fileDescriptor, &fdStat) == 0 else {
+            return Data()
+        }
+        let currentSize = UInt64(max(0, fdStat.st_size))
+        if currentSize < offset {
+            offset = 0
+        }
+        guard currentSize > offset else {
+            return Data()
+        }
+        try handle.seek(toOffset: offset)
+        var data = Data()
+        while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+            data.append(chunk)
+            offset += UInt64(chunk.count)
+        }
+        return data
     }
 }

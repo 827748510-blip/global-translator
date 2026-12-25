@@ -8,6 +8,8 @@ public enum SelectionTranslateError: Error, Equatable, Sendable, UISafeError {
     case translatorUnavailable
     case emptyResult
     case noTranslationNeeded
+    case optimizeEmptyResult
+    case optimizeServiceUnavailable
 
     public var uiSafeDescription: String {
         switch self {
@@ -17,6 +19,10 @@ public enum SelectionTranslateError: Error, Equatable, Sendable, UISafeError {
             return "翻译失败"
         case .noTranslationNeeded:
             return SelectionTranslateSupport.noTranslationNeededCopy
+        case .optimizeEmptyResult:
+            return SelectionTranslateSupport.optimizeFailedCopy
+        case .optimizeServiceUnavailable:
+            return SelectionTranslateSupport.optimizeUnavailableCopy
         }
     }
 }
@@ -28,7 +34,17 @@ public protocol SelectionTranslating: AnyObject {
         _ text: String,
         onPartial: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> SelectionTranslationOutcome
+    func translateBlocks(
+        _ texts: [String],
+        direction: SelectionTranslationDirection
+    ) async throws -> [String]
     func optimizePrompt(_ text: String, mode: PromptOptimizeMode) async throws -> String
+    func optimizePromptStreaming(
+        _ text: String,
+        mode: PromptOptimizeMode,
+        bypassCache: Bool,
+        onPartial: @escaping @MainActor @Sendable (String) -> Void
+    ) async throws -> SelectionOptimizeOutcome
 }
 
 @MainActor
@@ -38,6 +54,43 @@ public extension SelectionTranslating {
         onPartial: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> SelectionTranslationOutcome {
         try await translateSelection(text)
+    }
+
+    func translateBlocks(
+        _ texts: [String],
+        direction _: SelectionTranslationDirection
+    ) async throws -> [String] {
+        var results: [String] = []
+        results.reserveCapacity(texts.count)
+        for text in texts {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                results.append("")
+                continue
+            }
+            do {
+                let outcome = try await translateSelection(trimmed)
+                let cleaned = outcome.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                results.append(cleaned.isEmpty ? text : cleaned)
+            } catch let error as SelectionTranslateError where error == .noTranslationNeeded {
+                results.append(text)
+            }
+        }
+        return results
+    }
+
+    func optimizePromptStreaming(
+        _ text: String,
+        mode: PromptOptimizeMode,
+        bypassCache _: Bool,
+        onPartial: @escaping @MainActor @Sendable (String) -> Void
+    ) async throws -> SelectionOptimizeOutcome {
+        let result = try await optimizePrompt(text, mode: mode)
+        let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw SelectionTranslateError.optimizeEmptyResult }
+        onPartial(trimmed)
+        let truncated = text.count > SelectionTranslateSupport.maxSourceCharacters
+        return SelectionOptimizeOutcome(text: trimmed, sourceWasTruncated: truncated)
     }
 }
 
@@ -444,6 +497,15 @@ public final class SelectionTranslateController {
         optimizeMode = mode
         popover.optimizeMode = mode
         onOptimizeModeChange?(mode)
+        if let content = popover.currentContent,
+           !content.original.isEmpty,
+           !content.isCodeSnippet,
+           content.showsOptimizeAction,
+           content.status == .optimized || content.status == .optimizing,
+           enabled,
+           !isCaptureProtected() {
+            presentOptimize(original: content.original, screenFrame: content.screenFrame, bypassCache: false)
+        }
     }
 
     private func presentMissingDeepSeekKeyIfOriginal(_ original: String, screenFrame: CGRect) {
@@ -458,9 +520,11 @@ public final class SelectionTranslateController {
 
     private func performOptimize() {
         guard enabled, !isCaptureProtected(), let content = popover.currentContent, !content.original.isEmpty else { return }
-        guard !content.isCodeSnippet else { return }
+        guard content.status != .optimizing else { return }
+        guard !content.isCodeSnippet || CodeSnippetDetector.isMostlyNaturalLanguagePrompt(content.original) else { return }
         guard TextFilter.shouldOfferPromptOptimization(content.original, targetLanguage: targetLanguage) else { return }
-        presentOptimize(original: content.original, screenFrame: content.screenFrame)
+        let bypassCache = content.status == .optimized
+        presentOptimize(original: content.original, screenFrame: content.screenFrame, bypassCache: bypassCache)
     }
 
     private func snapshot(from content: SelectionPopoverContent) -> SelectedTextSnapshot {
@@ -571,7 +635,7 @@ public final class SelectionTranslateController {
         }
     }
 
-    private func presentOptimize(original: String, screenFrame: CGRect) {
+    private func presentOptimize(original: String, screenFrame: CGRect, bypassCache: Bool = false) {
         cancelPresentation()
         guard !isCaptureProtected() else {
             popover.dismiss()
@@ -586,18 +650,35 @@ public final class SelectionTranslateController {
         guard let translator = translator() else {
             popover.show(.failed(
                 original: original,
-                message: "翻译服务未就绪",
+                message: SelectionTranslateSupport.optimizeUnavailableCopy,
                 screenFrame: screenFrame,
                 showsOpenSettingsAction: true
             ))
             return
         }
         let mode = optimizeMode
+        let activeBackend = backend
         translateTask = Task { @MainActor [weak self] in
             do {
-                let optimized = try await translator.optimizePrompt(original, mode: mode)
+                let outcome = try await translator.optimizePromptStreaming(
+                    original,
+                    mode: mode,
+                    bypassCache: bypassCache
+                ) { [weak self] partial in
+                    guard let self,
+                          !Task.isCancelled,
+                          self.presentationGeneration == generation,
+                          !self.isCaptureProtected() else { return }
+                    let cleaned = SelectionTranslateSupport.cleanPromptOptimization(partial, original: original)
+                    guard !cleaned.isEmpty else { return }
+                    self.popover.show(.optimizing(
+                        original: original,
+                        screenFrame: screenFrame,
+                        message: cleaned
+                    ))
+                }
                 guard let self, !Task.isCancelled, self.presentationGeneration == generation else { return }
-                let text = optimized.trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = SelectionTranslateSupport.cleanPromptOptimization(outcome.text, original: original)
                 if text.isEmpty {
                     self.popover.show(.failed(
                         original: original,
@@ -606,16 +687,25 @@ public final class SelectionTranslateController {
                     ))
                     return
                 }
-                self.popover.show(.optimized(original: original, prompt: text, screenFrame: screenFrame))
+                self.popover.show(.optimized(
+                    original: original,
+                    prompt: text,
+                    screenFrame: screenFrame,
+                    sourceWasTruncated: outcome.sourceWasTruncated
+                ))
             } catch is CancellationError {
                 return
             } catch {
                 guard let self, !Task.isCancelled, self.presentationGeneration == generation else { return }
-                self.logger.event("selection_optimize_failed", fields: ["status": "error"])
+                self.logger.event("selection_optimize_failed", fields: [
+                    "status": "error",
+                    "mode": mode.rawValue,
+                    "backend": activeBackend.rawValue
+                ])
                 let showsSettings = Self.needsSettingsRecovery(error)
                 self.popover.show(.failed(
                     original: original,
-                    message: Self.describe(error),
+                    message: Self.describeOptimizeError(error),
                     screenFrame: screenFrame,
                     showsOpenSettingsAction: showsSettings
                 ))
@@ -632,10 +722,37 @@ public final class SelectionTranslateController {
                 return false
             }
         }
-        if let selection = error as? SelectionTranslateError, selection == .translatorUnavailable {
-            return true
+        if let selection = error as? SelectionTranslateError {
+            return selection == .translatorUnavailable || selection == .optimizeServiceUnavailable
         }
         return false
+    }
+
+    private static func describeOptimizeError(_ error: Error) -> String {
+        if let selection = error as? SelectionTranslateError {
+            switch selection {
+            case .emptyResult, .optimizeEmptyResult:
+                return SelectionTranslateSupport.optimizeFailedCopy
+            case .translatorUnavailable, .optimizeServiceUnavailable:
+                return SelectionTranslateSupport.optimizeUnavailableCopy
+            case .noTranslationNeeded:
+                return selection.uiSafeDescription
+            }
+        }
+        if let translation = error as? TranslationError {
+            switch translation {
+            case .invalidResponse, .invalidRequest:
+                return SelectionTranslateSupport.optimizeFailedCopy
+            case .missingCredential:
+                return SelectionTranslateSupport.missingDeepSeekKeyCopy
+            default:
+                return translation.uiSafeDescription
+            }
+        }
+        if let safe = error as? UISafeError {
+            return safe.uiSafeDescription
+        }
+        return UIFeedback.genericErrorMessage
     }
 
     private func isOwnFrontmostApplication() -> Bool {

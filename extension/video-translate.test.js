@@ -171,4 +171,525 @@ assert(docs.indexOf("WindowVisualUpdates") !== -1, "docs name visual path");
 const youtubeCaptionsTest = fs.readFileSync(path.join(dir, "youtube-captions.test.js"), "utf8");
 assert(youtubeCaptionsTest.indexOf("Do not treat YouTube iJ53c1zKgr8") !== -1, "unit skip fixture is not the corridor watch page");
 
-console.log("extension/video-translate.test.js ok");
+// =========================================================================
+// Real runtime VM + Mock DOM tests for video-translate.js (P1/P2/P3)
+// =========================================================================
+const vm = require("node:vm");
+const nodeAssert = require("node:assert/strict");
+const asrHelper = require("./video-asr");
+
+function createMockElement(tagName) {
+  const attrs = new Map();
+  const listeners = new Map();
+  const children = [];
+  const styleProps = new Map();
+  const classSet = new Set();
+  const el = {
+    tagName: String(tagName || "DIV").toUpperCase(),
+    localName: String(tagName || "div").toLowerCase(),
+    nodeType: 1,
+    isConnected: false,
+    parentNode: null,
+    children,
+    get childElementCount() { return children.length; },
+    textContent: "",
+    type: "",
+    accept: "",
+    files: [],
+    value: "",
+    className: "",
+    _shadow: null,
+    classList: {
+      add(c) { classSet.add(c); },
+      remove(c) { classSet.delete(c); },
+      contains(c) { return classSet.has(c); }
+    },
+    style: {
+      display: "",
+      cssText: "",
+      setProperty(k, v) { styleProps.set(k, v); if (k === "display") this.display = v; },
+      getPropertyValue(k) { return styleProps.get(k) || ""; }
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    attachShadow() {
+      const root = createMockElement("shadow-root");
+      root.isConnected = true;
+      el._shadow = root;
+      return root;
+    },
+    appendChild(child) {
+      child.parentNode = el;
+      child.isConnected = true;
+      children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) children.splice(idx, 1);
+      child.parentNode = null;
+      child.isConnected = false;
+      return child;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(type, ev = {}) {
+      const list = (listeners.get(type) || []).slice();
+      ev.target = ev.target || el;
+      ev.type = type;
+      ev.stopPropagation = ev.stopPropagation || (() => {});
+      ev.preventDefault = ev.preventDefault || (() => {});
+      for (const fn of list) fn(ev);
+    },
+    querySelectorAll(sel) {
+      if (sel === "track") return el._trackElements || [];
+      return [];
+    },
+    click() {
+      el.dispatchEvent("click", {});
+    }
+  };
+  return el;
+}
+
+function createVideoRuntimeHarness(options = {}) {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let runtimeMessageListener = null;
+  let storageChangeListener = null;
+  const sentMessages = [];
+  const body = createMockElement("body");
+  body.isConnected = true;
+  const documentElement = createMockElement("html");
+  documentElement.isConnected = true;
+
+  const video = createMockElement("video");
+  video.isConnected = true;
+  video.currentTime = options.initialTime || 1.5;
+  video.paused = options.paused === true;
+  video.ended = false;
+  video.muted = options.muted === true;
+  video.volume = options.volume !== undefined ? options.volume : 1;
+  video.textTracks = options.textTracks || [];
+  video._trackElements = options.trackElements || [];
+  video.getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 });
+
+  let visibilityState = "visible";
+  const youtubeOnChangeRef = { fn: null };
+  let ytCues = options.initialYtCues || [];
+  const isYoutube = options.youtube === true;
+  const ytChromeBottom = options.ytChromeBottom || null;
+
+  const ytMock = {
+    YOUTUBE_PROBE_MS: options.youtubeProbeMs || 8000,
+    MESSAGES: { noYouTubeCaptions: "未检测到外语字幕（请先打开 YouTube 字幕）" },
+    isActivePage() { return isYoutube; },
+    start(onChange) { youtubeOnChangeRef.fn = onChange; },
+    stop() { youtubeOnChangeRef.fn = null; },
+    cuesFor() { return ytCues; },
+    syncFromDom() {},
+    overlayParentNode() { return body; },
+    pageWorldAlive() { return true; },
+    collectDomCaptionText() { return ""; }
+  };
+
+  let fakeNow = 100000;
+  const scheduledTimeouts = [];
+  let nextTimerId = 1;
+  function fakeSetTimeout(fn, delay) {
+    const id = nextTimerId++;
+    scheduledTimeouts.push({ id, fn, at: fakeNow + (delay || 0), delay: delay || 0, active: true });
+    return id;
+  }
+  function fakeClearTimeout(id) {
+    const item = scheduledTimeouts.find((t) => t.id === id);
+    if (item) item.active = false;
+  }
+  const scheduledIntervals = [];
+  function fakeSetInterval(fn, delay) {
+    const id = nextTimerId++;
+    scheduledIntervals.push({ id, fn, delay, active: true });
+    return id;
+  }
+  function fakeClearInterval(id) {
+    const item = scheduledIntervals.find((t) => t.id === id);
+    if (item) item.active = false;
+  }
+  function advanceTime(ms) {
+    fakeNow += ms;
+    let ran = true;
+    while (ran) {
+      ran = false;
+      for (const t of scheduledTimeouts) {
+        if (t.active && t.at <= fakeNow) {
+          t.active = false;
+          ran = true;
+          t.fn();
+        }
+      }
+    }
+  }
+
+  class FakeDate extends Date {
+    static now() { return fakeNow; }
+  }
+
+  const fakeDoc = {
+    readyState: "complete",
+    body,
+    documentElement,
+    fullscreenElement: null,
+    get visibilityState() { return visibilityState; },
+    set visibilityState(v) { visibilityState = v; },
+    createElement: createMockElement,
+    querySelectorAll(sel) {
+      if (sel === "video") return [video];
+      return [];
+    },
+    querySelector(sel) {
+      if (sel === "video.html5-main-video") return isYoutube ? video : null;
+      if (sel === "video") return video;
+      if (sel === ".ytp-chrome-bottom") return ytChromeBottom;
+      return null;
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+  };
+
+  const fakeWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+  };
+
+  class FakeMutationObserver {
+    observe() {}
+    disconnect() {}
+  }
+
+  let sessionAccessAttempted = false;
+  const ctx = vm.createContext({
+    GlobalTranslatorSubtitleCues: cues,
+    GlobalTranslatorYouTubeCaptions: ytMock,
+    GlobalTranslatorVideoASR: asrHelper,
+    document: fakeDoc,
+    window: fakeWin,
+    MutationObserver: FakeMutationObserver,
+    requestAnimationFrame(fn) { return fakeSetTimeout(fn, 16); },
+    cancelAnimationFrame: fakeClearTimeout,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    setInterval: fakeSetInterval,
+    clearInterval: fakeClearInterval,
+    Date: FakeDate,
+    chrome: {
+      storage: {
+        local: {
+          get(_defaults, cb) { cb({ videoTranslateEnabled: options.initialEnabled !== false }); },
+          set() {}
+        },
+        get session() {
+          sessionAccessAttempted = true;
+          throw new Error("MV3 content script must not access chrome.storage.session directly");
+        },
+        onChanged: {
+          addListener(fn) { storageChangeListener = fn; }
+        }
+      },
+      runtime: {
+        lastError: null,
+        onMessage: { addListener(fn) { runtimeMessageListener = fn; } },
+        sendMessage(msg, cb) {
+          sentMessages.push(msg);
+          if (typeof options.onMessage === "function") {
+            const handled = options.onMessage(msg, cb);
+            if (handled) return;
+          }
+          if (msg.type === "ping") {
+            if (cb) cb({ ok: true, videoTranslateEnabled: options.initialEnabled !== false, autoTranslateEnabled: true, backendReady: true, cacheRevision: 1 });
+          } else if (msg.type === "get-sidecar") {
+            if (cb) cb({ ok: true, sidecar: options.initialSidecar || null });
+          } else if (msg.type === "video-asr") {
+            const asrStatus = options.asrStatus || (msg.needed ? "idle" : "idle");
+            if (cb) cb({ ok: true, enabled: asrStatus === "running", running: asrStatus === "running", status: asrStatus, message: "", cues: [] });
+          } else if (msg.type === "translate") {
+            if (cb) cb({ translations: msg.texts.map((t) => "中:" + t), retry: [] });
+          } else if (cb) {
+            cb({ ok: true });
+          }
+        }
+      }
+    }
+  });
+
+  vm.runInContext(fs.readFileSync(path.join(dir, "video-translate.js"), "utf8"), ctx);
+
+  function getOverlayParts() {
+    const host = body.children.find((c) => c.getAttribute("data-gt-video-translate") === "");
+    if (!host || !host._shadow) return null;
+    const style = host._shadow.children[0];
+    const box = host._shadow.children[1];
+    const pill = box.children[0];
+    const label = pill.children[0];
+    const closeButton = pill.children[1];
+    return { host, style, box, pill, label, closeButton };
+  }
+
+  return {
+    video,
+    body,
+    fakeDoc,
+    sentMessages,
+    getOverlayParts,
+    setYtCues(next) { ytCues = next; },
+    emitYoutubeChange(info) { if (youtubeOnChangeRef.fn) youtubeOnChangeRef.fn(info); },
+    emitRuntimeMessage(msg) {
+      let res = undefined;
+      runtimeMessageListener(msg, {}, (r) => { res = r; });
+      return res;
+    },
+    emitVisibility(state) {
+      visibilityState = state;
+      for (const fn of (docListeners.get("visibilitychange") || [])) fn({});
+    },
+    tickIntervals() {
+      for (const item of scheduledIntervals) {
+        if (item.active) item.fn();
+      }
+    },
+    advanceTime,
+    get sessionAccessAttempted() { return sessionAccessAttempted; },
+    triggerStorageChange(changes, area) { if (storageChangeListener) storageChangeListener(changes, area); }
+  };
+}
+
+(async () => {
+  // 1. P1-EXT-6 & P2-3 & P2-5 & P2-6: Close button syncs record.lastDisplay so new subtitles restore,
+  // dismissing no_foreign never mutes severe errors, Shadow CSS resets inherited styles & 28x28 close target,
+  // and YouTube .ytp-chrome-bottom dynamically raises overlay bottom offset.
+  {
+    const h = createVideoRuntimeHarness({
+      youtube: true,
+      initialEnabled: true,
+      ytChromeBottom: { getBoundingClientRect: () => ({ top: 380, bottom: 450, height: 70 }) }
+    });
+    // Advance past 8s YouTube probe window -> shows noYouTubeCaptions notice
+    h.advanceTime(8100);
+    const parts = h.getOverlayParts();
+    nodeAssert.ok(parts, "overlay mounted");
+    nodeAssert.equal(parts.box.style.display, "flex");
+    nodeAssert.equal(parts.pill.getAttribute("data-kind"), "notice");
+    nodeAssert.ok(parts.label.textContent.includes("未检测到外语字幕"));
+    // P2-5 & P2-6 CSS checks
+    nodeAssert.ok(parts.style.textContent.includes("font-weight:400"), "Shadow DOM resets font-weight");
+    nodeAssert.ok(parts.style.textContent.includes("letter-spacing:normal"), "Shadow DOM resets letter-spacing");
+    nodeAssert.ok(parts.style.textContent.includes("writing-mode:horizontal-tb"), "Shadow DOM resets writing-mode");
+    nodeAssert.ok(parts.style.textContent.includes("min-width:28px;min-height:28px"), "close button meets 28x28 hit target");
+    // P2-5 YouTube control bar dynamic avoidance: bar top is 380, barInset = (450-380)+12 = 82 (> default 63)
+    const transform = parts.host.style.getPropertyValue("transform");
+    const matchY = /translate3d\(\d+px,(\d+)px,0\)/.exec(transform);
+    nodeAssert.ok(matchY && Number(matchY[1]) <= 248, "overlay shifted above .ytp-chrome-bottom");
+
+    // Click close button -> hides notice AND updates record.lastDisplay = "none"
+    parts.closeButton.click();
+    nodeAssert.equal(parts.box.style.display, "none");
+
+    // Now foreign captions arrive -> box MUST immediately restore display="flex"!
+    h.setYtCues([{ start: 0, end: 5, text: "Hello YouTube" }]);
+    h.emitYoutubeChange({ reason: "captions" });
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(parts.box.style.display, "flex", "P1-EXT-6: subtitle restores display after close button");
+    nodeAssert.equal(parts.pill.getAttribute("data-kind"), "cue");
+    nodeAssert.equal(parts.label.textContent, "中:Hello YouTube");
+  }
+
+  // 2. P2-3: Dismissing "no_foreign" does NOT silence severe "service_error" notice!
+  {
+    let failTranslate = false;
+    const h = createVideoRuntimeHarness({
+      youtube: true,
+      initialEnabled: true,
+      onMessage(msg, cb) {
+        if (msg.type === "translate" && failTranslate) {
+          cb({ error: "http 503" });
+          return true;
+        }
+        return false;
+      }
+    });
+    h.advanceTime(8100);
+    const parts = h.getOverlayParts();
+    nodeAssert.equal(parts.box.style.display, "flex");
+    parts.closeButton.click();
+    nodeAssert.equal(parts.box.style.display, "none");
+
+    // Severe error occurs on a foreign cue -> MUST show "翻译服务不可用" despite earlier no_foreign dismiss!
+    failTranslate = true;
+    h.setYtCues([{ start: 0, end: 5, text: "Breaking news" }]);
+    h.emitYoutubeChange({ reason: "captions" });
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(parts.box.style.display, "flex", "severe service error is never muted by no_foreign dismiss");
+    nodeAssert.equal(parts.label.textContent, "翻译服务不可用");
+  }
+
+  // 3. P1-EXT-4: YouTube SPA navigate resets probed=false, clears dismissed notices, and re-arms full 8s probe window!
+  {
+    const h = createVideoRuntimeHarness({ youtube: true, initialEnabled: true });
+    h.setYtCues([{ start: 0, end: 5, text: "First video line" }]);
+    h.emitYoutubeChange({ reason: "captions" });
+    await new Promise((r) => setTimeout(r, 15));
+    const parts = h.getOverlayParts();
+    nodeAssert.equal(parts.label.textContent, "中:First video line");
+
+    // Navigate to a second video with no captions yet
+    h.setYtCues([]);
+    h.emitYoutubeChange({ reason: "navigate" });
+    // After 4s (< 8s YouTube probe window): MUST NOT flash noYouTubeCaptions yet!
+    h.advanceTime(4000);
+    nodeAssert.equal(parts.box.style.display, "none", "still inside 8s probe window after navigate");
+    // After full 8s: now shows noYouTubeCaptions notice!
+    h.advanceTime(4100);
+    nodeAssert.equal(parts.box.style.display, "flex", "shows notice after 8s probe window expires");
+    nodeAssert.ok(parts.label.textContent.includes("未检测到外语字幕"));
+  }
+
+  // 4. P1-EXT-3: visibilitychange to hidden immediately sends video-asr needed:false!
+  {
+    const h = createVideoRuntimeHarness({ youtube: false, initialEnabled: true, paused: false, muted: false, asrStatus: "running" });
+    // Wait past 4s probe window so audible captionless video starts ASR
+    h.advanceTime(4100);
+    const asrBeforeHide = h.sentMessages.filter((m) => m.type === "video-asr");
+    nodeAssert.ok(asrBeforeHide.some((m) => m.needed === true), "audible video requested ASR needed:true");
+
+    h.emitVisibility("hidden");
+    const asrAfterHide = h.sentMessages.filter((m) => m.type === "video-asr");
+    nodeAssert.equal(asrAfterHide[asrAfterHide.length - 1].needed, false, "visibilitychange->hidden immediately sends needed:false");
+  }
+
+  // 5. P2-3: result.retry triggers exponential backoff instead of 4x/sec tight loop!
+  {
+    let translateCalls = 0;
+    const h = createVideoRuntimeHarness({
+      youtube: true,
+      initialEnabled: true,
+      initialYtCues: [{ start: 0, end: 10, text: "Retry line" }],
+      onMessage(msg, cb) {
+        if (msg.type === "translate") {
+          translateCalls++;
+          cb({ translations: [""], retry: [0] });
+          return true;
+        }
+        return false;
+      }
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(translateCalls, 1);
+
+    // Trigger 4 paint ticks over 800ms (< 1000ms initial backoff) -> MUST NOT fire extra calls!
+    for (let i = 0; i < 4; i++) {
+      h.advanceTime(200);
+      h.tickIntervals();
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(translateCalls, 1, "backoff prevents 4x/sec retry loop");
+
+    // Advance past 1s backoff -> 2nd attempt fires (and doubles backoff to 2s)
+    h.advanceTime(300);
+    h.tickIntervals();
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(translateCalls, 2, "2nd retry fires after 1s backoff");
+
+    // Another 1.2s (< 2s doubled backoff) -> still blocked!
+    h.advanceTime(1200);
+    h.tickIntervals();
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(translateCalls, 2, "2nd retry backed off to 2s");
+  }
+
+  // 6. P1-EXT-1 & P2-7: Sidecar restored via get-sidecar (no storage.session access!),
+  // open-sidecar-picker mounts in-page Shadow DOM picker, and clear-cache re-translates!
+  {
+    let round = 0;
+    const h = createVideoRuntimeHarness({
+      youtube: false,
+      initialEnabled: true,
+      initialSidecar: { name: "movie.srt", text: "1\n00:00:00,000 --> 00:00:05,000\nSidecar line" },
+      onMessage(msg, cb) {
+        if (msg.type === "translate") {
+          round++;
+          cb({ translations: msg.texts.map((t) => "轮" + round + ":" + t), retry: [] });
+          return true;
+        }
+        return false;
+      }
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(h.sessionAccessAttempted, false, "never touches chrome.storage.session directly");
+    nodeAssert.ok(h.sentMessages.some((m) => m.type === "get-sidecar"), "requests get-sidecar on startup");
+    const parts = h.getOverlayParts();
+    nodeAssert.equal(parts.label.textContent, "轮1:Sidecar line");
+
+    // P2-7 clear-cache clears video translation cache and re-translates!
+    const clearRes = h.emitRuntimeMessage({ type: "clear-cache", cacheRevision: 2 });
+    nodeAssert.equal(clearRes && clearRes.ok, true);
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(parts.label.textContent, "轮2:Sidecar line", "clear-cache triggers re-translation");
+
+    // P1-EXT-1 open-sidecar-picker mounts in-page picker host & responds { ok: true }
+    const pickerRes = h.emitRuntimeMessage({ type: "open-sidecar-picker" });
+    nodeAssert.equal(pickerRes && pickerRes.ok, true);
+    const pickerHost = h.body.children.find((c) => c.getAttribute("data-gt-video-translate") === "picker");
+    nodeAssert.ok(pickerHost, "in-page sidecar picker mounted");
+  }
+
+  // 7. P2-3: Async empty <track> cues are NOT cached; once loaded and "load" fires, cues translate!
+  {
+    const trackObj = { kind: "subtitles", mode: "disabled", cues: [] };
+    const trackEl = createMockElement("track");
+    const h = createVideoRuntimeHarness({
+      youtube: false,
+      initialEnabled: true,
+      textTracks: [trackObj],
+      trackElements: [trackEl]
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    nodeAssert.equal(trackObj.mode, "hidden", "disabled track switched to hidden");
+    nodeAssert.equal(h.sentMessages.filter((m) => m.type === "translate").length, 0, "empty track sends nothing");
+
+    // Simulate async WebVTT finishing load
+    trackObj.cues = [{ startTime: 0, endTime: 5, text: "Loaded asynchronously" }];
+    trackEl.dispatchEvent("load");
+    await new Promise((r) => setTimeout(r, 15));
+    const parts = h.getOverlayParts();
+    nodeAssert.equal(parts.label.textContent, "中:Loaded asynchronously", "async track load event picks up cues");
+  }
+
+  console.log("extension/video-translate.test.js ok");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

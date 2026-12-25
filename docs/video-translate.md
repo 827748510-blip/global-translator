@@ -145,7 +145,7 @@ Chrome 加载 `extension/`，打开视频翻译开关。
    ```
 
    访问 `http://127.0.0.1:8765/video-translate-demo.html`，选择任意本地视频，播放。约 0–3 秒、3–6 秒应看到中文叠层；9–12 秒的中文 cue 不应再译。播放过程中关掉同一行的开关，叠层消失且视频不停。
-5. 可选：扩展弹窗点「选择本地字幕」，选 `extension/fixtures/sample.en.srt` 或 `.vtt`，叠层按侧车时间轴对齐。
+5. 可选：扩展弹窗点「加载本地字幕 (SRT/VTT)」，选 `extension/fixtures/sample.en.srt` 或 `.vtt`，叠层按侧车时间轴对齐。
 6. 退出桌面端后再播放外语 cue，应出现「翻译服务不可用」，视频继续。
 
 ### Phase B1：YouTube（必须开字幕）

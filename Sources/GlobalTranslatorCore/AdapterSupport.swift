@@ -1,6 +1,6 @@
 import Foundation
 
-enum TranslationRequestValidator {
+public enum TranslationRequestValidator {
     static let maximumItems = 24
     static let maximumSourceCharacters = 4_000
     /// One selection chunk can emit ~2k Chinese characters at the scaled local `max_tokens`.
@@ -13,7 +13,7 @@ enum TranslationRequestValidator {
     /// 结果长度上限按本次请求的源文长度放大。固定 8192 字的前提是「译文不比源文
     /// 长多少」，而中文译成英文天然膨胀一倍：一段 4000 字的中文源（跨窗口批或
     /// 长选区）译出来就可能超过 8192 字，被误判成 `translation text is empty or too long`。
-    static func outputCharacterLimit(sourceCharacters: Int) -> Int {
+    public static func outputCharacterLimit(sourceCharacters: Int) -> Int {
         guard sourceCharacters > 0 else { return maximumOutputCharacters }
         return max(maximumOutputCharacters, sourceCharacters * maximumOutputExpansion)
     }
@@ -1078,6 +1078,8 @@ enum AdapterHTTPMapping {
             return .unauthorized
         case 403:
             return .forbidden
+        case 404:
+            return .modelUnavailable
         case 429:
             return .rateLimited(retryAfter: retryAfter(from: response.header("Retry-After")))
         case 500...599:
@@ -1094,8 +1096,10 @@ enum AdapterHTTPMapping {
                 return .redirectRejected
             case .timeout:
                 return .timeout
-            case .responseTooLarge, .invalidResponse:
+            case .responseTooLarge:
                 return .invalidResponse("response body is too large")
+            case .invalidResponse:
+                return .invalidResponse("invalid HTTP response")
             case .networkFailure:
                 return .networkFailure
             }
@@ -1103,11 +1107,129 @@ enum AdapterHTTPMapping {
         return .networkFailure
     }
 
-    private static func retryAfter(from value: String?) -> TimeInterval? {
-        guard let value, let seconds = TimeInterval(value.trimmingCharacters(in: .whitespacesAndNewlines)), seconds >= 0 else {
+    static func retryAfter(from value: String?) -> TimeInterval? {
+        guard let value,
+              let seconds = TimeInterval(value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              seconds.isFinite,
+              seconds >= 0 else {
             return nil
         }
         return seconds
+    }
+}
+
+/// Bounded exponential backoff retry helper for idempotent, non-streaming HTTP
+/// requests. Retries only 429 (when absent or short `Retry-After`), 502, 503,
+/// 504, and transient `.timeout` errors, respecting `Task.isCancelled`.
+public struct AdapterRetryPolicy: Sendable {
+    public let maxRetries: Int
+    public let baseDelay: TimeInterval
+    public let maxDelay: TimeInterval
+    public let maxRetryAfterToWait: TimeInterval
+    private let jitterFactor: @Sendable () -> Double
+    private let sleepOperation: @Sendable (TimeInterval) async throws -> Void
+
+    public static let `default` = AdapterRetryPolicy(
+        maxRetries: 2,
+        baseDelay: 0.25,
+        maxDelay: 2.0,
+        maxRetryAfterToWait: 2.0
+    )
+
+    public static let disabled = AdapterRetryPolicy(
+        maxRetries: 0,
+        baseDelay: 0,
+        maxDelay: 0,
+        maxRetryAfterToWait: 0
+    )
+
+    public init(
+        maxRetries: Int = 2,
+        baseDelay: TimeInterval = 0.25,
+        maxDelay: TimeInterval = 2.0,
+        maxRetryAfterToWait: TimeInterval = 2.0,
+        jitterFactor: @escaping @Sendable () -> Double = { Double.random(in: 0.75...1.25) },
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            let bounded = max(0, seconds)
+            let nanoseconds = UInt64(min(bounded, Double(UInt64.max) / 1_000_000_000) * 1_000_000_000)
+            try await Task.sleep(nanoseconds: nanoseconds)
+        }
+    ) {
+        self.maxRetries = max(0, maxRetries)
+        self.baseDelay = max(0, baseDelay)
+        self.maxDelay = max(0, maxDelay)
+        self.maxRetryAfterToWait = max(0, maxRetryAfterToWait)
+        self.jitterFactor = jitterFactor
+        self.sleepOperation = sleep
+    }
+
+    func execute(
+        _ operation: () async throws -> HTTPResponse
+    ) async throws -> HTTPResponse {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            let response: HTTPResponse
+            do {
+                response = try await operation()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch HTTPTransportError.timeout {
+                guard attempt < maxRetries else {
+                    throw TranslationError.timeout
+                }
+                let delay = backoffDelay(attempt: attempt)
+                attempt += 1
+                try await sleepBeforeRetry(delay)
+                continue
+            } catch {
+                throw AdapterHTTPMapping.error(for: error)
+            }
+
+            if let delay = retryDelay(for: response, attempt: attempt) {
+                attempt += 1
+                try await sleepBeforeRetry(delay)
+                continue
+            }
+            return response
+        }
+    }
+
+    func backoffDelay(attempt: Int) -> TimeInterval {
+        guard baseDelay > 0, maxDelay > 0 else { return 0 }
+        let exponential = baseDelay * pow(2.0, Double(max(0, attempt)))
+        let capped = min(exponential, maxDelay)
+        let jitter = min(max(jitterFactor(), 0.5), 1.5)
+        return min(capped * jitter, maxDelay)
+    }
+
+    private func retryDelay(for response: HTTPResponse, attempt: Int) -> TimeInterval? {
+        guard attempt < maxRetries else { return nil }
+        switch response.statusCode {
+        case 429:
+            if let retryAfter = AdapterHTTPMapping.retryAfter(from: response.header("Retry-After")) {
+                // Respect long Retry-After by surfacing `.rateLimited` immediately
+                // so the circuit breaker opens instead of stalling inside retries.
+                guard retryAfter <= maxRetryAfterToWait else { return nil }
+                return min(max(retryAfter, backoffDelay(attempt: attempt)), maxRetryAfterToWait)
+            }
+            return backoffDelay(attempt: attempt)
+        case 502, 503, 504:
+            return backoffDelay(attempt: attempt)
+        default:
+            return nil
+        }
+    }
+
+    private func sleepBeforeRetry(_ seconds: TimeInterval) async throws {
+        try Task.checkCancellation()
+        guard seconds > 0 else { return }
+        do {
+            try await sleepOperation(seconds)
+        } catch is CancellationError {
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
     }
 }
 

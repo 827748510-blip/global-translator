@@ -6,6 +6,7 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
     public let model: String
 
     private let transport: any HTTPTransport
+    private let retryPolicy: AdapterRetryPolicy
 
     public init(
         baseURL: URL,
@@ -13,17 +14,29 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
         transport: any HTTPTransport = URLSessionHTTPTransport(
             requestTimeout: 90,
             resourceTimeout: 180
-        )
+        ),
+        retryPolicy: AdapterRetryPolicy = .default
     ) throws {
         self.baseURL = try EndpointValidator.validateLocalBaseURL(baseURL)
         self.model = model
         self.transport = transport
+        self.retryPolicy = retryPolicy
     }
 
     public func healthCheck() async -> BackendHealth {
+        await healthCheck(includeInferenceProbe: true)
+    }
+
+    public func lightweightHealthCheck() async -> BackendHealth {
+        await healthCheck(includeInferenceProbe: false)
+    }
+
+    public func healthCheck(includeInferenceProbe: Bool) async -> BackendHealth {
         let models: [String]
         do {
             models = try await listModels()
+        } catch is CancellationError {
+            return BackendHealth(status: .unavailable, message: "Health check cancelled")
         } catch let error as TranslationError {
             return health(for: error)
         } catch {
@@ -43,6 +56,9 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
                 availableModels: models
             )
         }
+        guard includeInferenceProbe else {
+            return BackendHealth(status: .healthy, message: "本地后端已就绪", availableModels: models)
+        }
         do {
             let sampleID = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
             let sampleSource = "Hello"
@@ -61,6 +77,8 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
                 )
             }
             return BackendHealth(status: .healthy, message: "本地后端已就绪", availableModels: models)
+        } catch is CancellationError {
+            return BackendHealth(status: .unavailable, message: "Health check cancelled", availableModels: models)
         } catch let error as TranslationError {
             let failure = health(for: error)
             return BackendHealth(status: failure.status, message: failure.message, availableModels: models)
@@ -74,6 +92,7 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
     }
 
     public func translate(_ request: TranslationRequest) async throws -> TranslationResult {
+        try Task.checkCancellation()
         try TranslationRequestValidator.validate(request)
         guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TranslationError.invalidConfiguration("local model is not configured")
@@ -83,11 +102,9 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = body
-        let response: HTTPResponse
-        do {
-            response = try await transport.send(urlRequest)
-        } catch {
-            throw AdapterHTTPMapping.error(for: error)
+        let finalRequest = urlRequest
+        let response = try await retryPolicy.execute {
+            try await transport.send(finalRequest)
         }
         if let error = AdapterHTTPMapping.error(for: response) {
             throw error
@@ -109,6 +126,11 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
     }
 
     public func completePlain(system: String, user: String) async throws -> String {
+        try await completePlain(system: system, user: user, options: .default)
+    }
+
+    public func completePlain(system: String, user: String, options: PlainCompletionOptions) async throws -> String {
+        try Task.checkCancellation()
         let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSystem.isEmpty, !trimmedUser.isEmpty else {
@@ -117,16 +139,23 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
         guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TranslationError.invalidConfiguration("local model is not configured")
         }
-        let body = try makePlainPayload(system: trimmedSystem, user: trimmedUser)
+        let resolvedMaxTokens = options.maxTokens.map { min(4_096, max(128, $0)) }
+            ?? min(4_096, max(Self.plainCompletionMaxTokens, trimmedUser.count * 2 + 128))
+        let resolvedTemperature = options.temperature ?? 0.3
+        let body = try makePlainPayload(
+            system: trimmedSystem,
+            user: trimmedUser,
+            stream: false,
+            temperature: resolvedTemperature,
+            maxTokens: resolvedMaxTokens
+        )
         var urlRequest = URLRequest(url: baseURL.appendingPathComponent("chat/completions"))
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = body
-        let response: HTTPResponse
-        do {
-            response = try await transport.send(urlRequest)
-        } catch {
-            throw AdapterHTTPMapping.error(for: error)
+        let finalRequest = urlRequest
+        let response = try await retryPolicy.execute {
+            try await transport.send(finalRequest)
         }
         if let error = AdapterHTTPMapping.error(for: response) {
             throw error
@@ -142,6 +171,16 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
         user: String,
         onDelta: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
+        try await streamPlain(system: system, user: user, options: .default, onDelta: onDelta)
+    }
+
+    public func streamPlain(
+        system: String,
+        user: String,
+        options: PlainCompletionOptions,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        try Task.checkCancellation()
         let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSystem.isEmpty, !trimmedUser.isEmpty else {
@@ -150,12 +189,14 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
         guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TranslationError.invalidConfiguration("local model is not configured")
         }
-        let maxTokens = min(4_096, max(Self.plainCompletionMaxTokens, trimmedUser.count * 2 + 128))
+        let maxTokens = options.maxTokens.map { min(4_096, max(128, $0)) }
+            ?? min(4_096, max(Self.plainCompletionMaxTokens, trimmedUser.count * 2 + 128))
+        let temperature = options.temperature ?? 0.1
         let body = try makePlainPayload(
             system: trimmedSystem,
             user: trimmedUser,
             stream: true,
-            temperature: 0.1,
+            temperature: temperature,
             maxTokens: maxTokens
         )
         var urlRequest = URLRequest(url: baseURL.appendingPathComponent("chat/completions"))
@@ -170,6 +211,8 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
             response = try await transport.sendStreaming(urlRequest) { chunk in
                 await collector.push(chunk, onDelta: onDelta)
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw AdapterHTTPMapping.error(for: error)
         }
@@ -180,6 +223,15 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
             throw TranslationError.invalidResponse("unexpected local HTTP status")
         }
         let finished = await collector.finish(onDelta: onDelta)
+        if finished.streamError {
+            throw TranslationError.invalidResponse("local stream returned error payload")
+        }
+        if finished.finishReason == "length" {
+            throw TranslationError.invalidResponse("local stream truncated due to length limit")
+        }
+        if finished.sawSSE && !finished.sawDone && finished.finishReason != "stop" {
+            throw TranslationError.invalidResponse("local stream ended before completion")
+        }
         let trimmed = finished.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             return trimmed
@@ -225,8 +277,9 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
     /// legal 中→英 translation surfaces as 「翻译失败」.
     static func maxTokens(itemCount: Int, sourceCharacters: Int = 0, expansion: Double = 1.0) -> Int {
         let overlayBudget = min(256, 64 + 64 * max(itemCount, 1))
-        guard sourceCharacters > 320 else { return overlayBudget }
-        let scaled = Int((Double(sourceCharacters) * max(expansion, 1.0)).rounded(.up)) + 128
+        let effectiveCharacters = Double(max(sourceCharacters, 0)) * max(expansion, 1.0)
+        guard effectiveCharacters > 320 else { return overlayBudget }
+        let scaled = Int(effectiveCharacters.rounded(.up)) + 128
         return min(4_096, max(overlayBudget, scaled))
     }
 
@@ -235,11 +288,9 @@ public struct LocalOpenAIBackend: TranslationBackend, Sendable {
     private func listModels() async throws -> [String] {
         var request = URLRequest(url: baseURL.appendingPathComponent("models"))
         request.httpMethod = "GET"
-        let response: HTTPResponse
-        do {
-            response = try await transport.send(request)
-        } catch {
-            throw AdapterHTTPMapping.error(for: error)
+        let finalRequest = request
+        let response = try await retryPolicy.execute {
+            try await transport.send(finalRequest)
         }
         if let error = AdapterHTTPMapping.error(for: response) {
             throw error
@@ -353,10 +404,66 @@ private struct PlainChatPayload: Encodable {
     }
 }
 
+private struct LocalSSELineScanner {
+    private var buffer = Data()
+    private(set) var sawDataLine = false
+    private(set) var sawDone = false
+
+    mutating func push(_ chunk: Data) -> [String] {
+        guard !chunk.isEmpty else { return [] }
+        buffer.append(chunk)
+        var payloads: [String] = []
+        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer[..<newlineIndex]
+            let nextIndex = buffer.index(after: newlineIndex)
+            buffer.removeSubrange(buffer.startIndex..<nextIndex)
+            if let payload = parseLineData(lineData) {
+                payloads.append(payload)
+            }
+        }
+        return payloads
+    }
+
+    mutating func finish() -> [String] {
+        guard !buffer.isEmpty else { return [] }
+        let trailing = buffer
+        buffer.removeAll(keepingCapacity: false)
+        if let payload = parseLineData(trailing) {
+            return [payload]
+        }
+        return []
+    }
+
+    private mutating func parseLineData(_ rawLine: Data) -> String? {
+        var line = rawLine
+        if line.last == 0x0D {
+            line = line.dropLast()
+        }
+        guard let decoded = String(data: line, encoding: .utf8),
+              decoded.hasPrefix("data:") else {
+            return nil
+        }
+        sawDataLine = true
+        var payload = String(decoded.dropFirst(5))
+        if payload.first == " " {
+            payload.removeFirst()
+        }
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "[DONE]" {
+            sawDone = true
+            return nil
+        }
+        return payload
+    }
+}
+
 private actor LocalSSEStreamCollector {
-    private var sse = SSELineParser()
+    private var sse = LocalSSELineScanner()
     private var think = ThinkTagStreamFilter()
     private var accumulated = ""
+    private var streamError = false
+    private var finishReason: String?
     private var rawFallback = Data()
     private let maxFallbackBytes = 65_536
 
@@ -369,20 +476,54 @@ private actor LocalSSEStreamCollector {
         }
     }
 
-    func finish(onDelta: @Sendable (String) async -> Void) async -> (text: String, sawSSE: Bool, rawFallback: Data) {
+    func finish(onDelta: @Sendable (String) async -> Void) async -> (
+        text: String,
+        sawSSE: Bool,
+        sawDone: Bool,
+        finishReason: String?,
+        streamError: Bool,
+        rawFallback: Data
+    ) {
         for payload in sse.finish() {
             await handlePayload(payload, onDelta: onDelta)
         }
-        let trailing = think.finish()
-        if !trailing.isEmpty {
-            accumulated.append(trailing)
-            await onDelta(trailing)
+        if !streamError && finishReason != "length" && (!sse.sawDataLine || sse.sawDone || finishReason == "stop") {
+            let trailing = think.finish()
+            if !trailing.isEmpty {
+                accumulated.append(trailing)
+                await onDelta(trailing)
+            }
         }
-        return (accumulated, sse.sawDataLine, rawFallback)
+        return (accumulated, sse.sawDataLine, sse.sawDone, finishReason, streamError, rawFallback)
     }
 
     private func handlePayload(_ payload: String, onDelta: @Sendable (String) async -> Void) async {
-        guard let rawDelta = LocalOpenAIBackend.extractSSEDelta(from: payload), !rawDelta.isEmpty else { return }
+        guard let data = payload.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        if let err = json["error"], !(err is NSNull) {
+            streamError = true
+            return
+        }
+        guard let choices = json["choices"] as? [[String: Any]],
+              let choice = choices.first else {
+            return
+        }
+        if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
+            finishReason = reason
+        }
+        let rawDelta: String?
+        if let delta = choice["delta"] as? [String: Any],
+           let content = delta["content"] as? String {
+            rawDelta = content
+        } else if let message = choice["message"] as? [String: Any],
+                  let content = message["content"] as? String {
+            rawDelta = content
+        } else {
+            rawDelta = nil
+        }
+        guard let rawDelta, !rawDelta.isEmpty else { return }
         let visible = think.push(rawDelta)
         if !visible.isEmpty {
             accumulated.append(visible)

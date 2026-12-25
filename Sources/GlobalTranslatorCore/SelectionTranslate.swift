@@ -267,6 +267,16 @@ public enum SelectionPopoverStatus: Equatable, Sendable {
     case failed
 }
 
+public struct SelectionOptimizeOutcome: Equatable, Sendable {
+    public let text: String
+    public let sourceWasTruncated: Bool
+
+    public init(text: String, sourceWasTruncated: Bool = false) {
+        self.text = text
+        self.sourceWasTruncated = sourceWasTruncated
+    }
+}
+
 public struct SelectionTranslationOutcome: Equatable, Sendable {
     public let text: String
     public let sourceWasTruncated: Bool
@@ -352,7 +362,10 @@ public struct SelectionPopoverContent: Equatable, Sendable {
         self.loadingMessage = loadingMessage
         self.showsOpenSettingsAction = showsOpenSettingsAction
         self.isScreenshotResult = isScreenshotResult
-        self.isCodeSnippet = isCodeSnippet ?? CodeSnippetDetector.isCode(original)
+        self.isCodeSnippet = isCodeSnippet ?? (
+            CodeSnippetDetector.isCode(original)
+                && !CodeSnippetDetector.isMostlyNaturalLanguagePrompt(original)
+        )
     }
 
     public var displayTranslation: String {
@@ -361,6 +374,7 @@ public struct SelectionPopoverContent: Equatable, Sendable {
             if let loadingMessage, !loadingMessage.isEmpty { return loadingMessage }
             return "翻译中…"
         case .optimizing:
+            if let loadingMessage, !loadingMessage.isEmpty { return loadingMessage }
             return SelectionTranslateSupport.optimizingCopy
         case .alreadyChinese:
             return SelectionTranslateSupport.alreadyChineseCopy
@@ -372,7 +386,9 @@ public struct SelectionPopoverContent: Equatable, Sendable {
             return translation.isEmpty ? "翻译失败" : translation
         case .translated:
             return Self.translatedDisplay(translation, sourceWasTruncated: sourceWasTruncated)
-        case .extractedText, .optimized:
+        case .optimized:
+            return Self.optimizedDisplay(translation, sourceWasTruncated: sourceWasTruncated)
+        case .extractedText:
             return translation
         }
     }
@@ -381,6 +397,13 @@ public struct SelectionPopoverContent: Equatable, Sendable {
         guard sourceWasTruncated else { return translation }
         let note = SelectionTranslateSupport.truncatedSourceCopy
         let body = translation.trimmingCharacters(in: .whitespacesAndNewlines)
+        return body.isEmpty ? note : body + "\n\n" + note
+    }
+
+    public static func optimizedDisplay(_ prompt: String, sourceWasTruncated: Bool) -> String {
+        guard sourceWasTruncated else { return prompt }
+        let note = SelectionTranslateSupport.truncatedOptimizeCopy
+        let body = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         return body.isEmpty ? note : body + "\n\n" + note
     }
 
@@ -495,30 +518,41 @@ public struct SelectionPopoverContent: Equatable, Sendable {
             translation: text,
             status: .extractedText,
             screenFrame: screenFrame,
-            allowsPromptOptimize: false,
+            allowsPromptOptimize: true,
             allowsRetranslate: true,
             clipboardHint: clipboardHint,
             isScreenshotResult: true
         )
     }
 
-    public static func optimizing(original: String, screenFrame: CGRect) -> SelectionPopoverContent {
+    public static func optimizing(
+        original: String,
+        screenFrame: CGRect,
+        message: String? = nil
+    ) -> SelectionPopoverContent {
         SelectionPopoverContent(
             original: original,
             originalPreview: SelectionTranslateSupport.truncatedOriginal(original),
             translation: "",
             status: .optimizing,
-            screenFrame: screenFrame
+            screenFrame: screenFrame,
+            loadingMessage: message
         )
     }
 
-    public static func optimized(original: String, prompt: String, screenFrame: CGRect) -> SelectionPopoverContent {
+    public static func optimized(
+        original: String,
+        prompt: String,
+        screenFrame: CGRect,
+        sourceWasTruncated: Bool = false
+    ) -> SelectionPopoverContent {
         SelectionPopoverContent(
             original: original,
             originalPreview: SelectionTranslateSupport.truncatedOriginal(original),
             translation: prompt,
             status: .optimized,
-            screenFrame: screenFrame
+            screenFrame: screenFrame,
+            sourceWasTruncated: sourceWasTruncated
         )
     }
 
@@ -593,9 +627,11 @@ public enum SelectionTranslateSupport {
     public static let alreadyChineseCopy = "已是中文"
     public static let noTranslationNeededCopy = "专有名词，无需翻译"
     public static let truncatedSourceCopy = "原文过长，仅翻译了部分内容"
+    public static let truncatedOptimizeCopy = "原文过长，仅优化了前 4000 字"
     public static let defaultTargetLanguage = "zh-Hans"
     public static let optimizingCopy = "优化中…"
     public static let optimizeFailedCopy = "优化失败"
+    public static let optimizeUnavailableCopy = "优化服务未就绪"
     public static let missingDeepSeekKeyCopy = "请到设置填写 DeepSeek API Key 并测试连接"
     public static let copyFeedbackMilliseconds = 1_500
     public static let chunkJoinSeparator = "\n\n"
@@ -648,6 +684,60 @@ public enum SelectionTranslateSupport {
                 text = String(text.dropFirst(label.count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 break
             }
+        }
+        return text
+    }
+
+    private static let promptOptimizeThinkRegex = try! NSRegularExpression(
+        pattern: #"<think>[\s\S]*?</think>"#,
+        options: .caseInsensitive
+    )
+
+    /// Cleans stray wrapper fences, `<think>` blocks, quotes, and chatty prefixes
+    /// returned by plain prompt-optimization completions without mutating quotes
+    /// or labels that already existed in the original draft.
+    public static func cleanPromptOptimization(_ raw: String, original: String? = nil) -> String {
+        var text = raw
+        if text.range(of: "<think>", options: .caseInsensitive) != nil {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = promptOptimizeThinkRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = original?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if text.hasPrefix("```"), !source.hasPrefix("```") {
+            if let newline = text.firstIndex(of: "\n") {
+                var body = String(text[text.index(after: newline)...])
+                if let closing = body.range(of: "```", options: .backwards) {
+                    body = String(body[..<closing.lowerBound])
+                }
+                text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        let labels = [
+            "优化后的提示词：", "优化后的提示词:",
+            "优化后：", "优化后:",
+            "改写后：", "改写后:",
+            "改写如下：", "改写如下:",
+            "修改后：", "修改后:",
+            "Optimized:", "OPTIMIZED:",
+            "Rewritten:", "REWRITTEN:"
+        ]
+        for label in labels {
+            if text.hasPrefix(label) {
+                if source.hasPrefix(label) { break }
+                text = String(text.dropFirst(label.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+
+        for _ in 0..<2 {
+            guard text.count >= 2 else { break }
+            let pairs: [(Character, Character)] = [("\"", "\""), ("“", "”"), ("「", "」")]
+            guard let pair = pairs.first(where: { text.first == $0.0 && text.last == $0.1 }) else { break }
+            if source.count >= 2, source.first == pair.0, source.last == pair.1 { break }
+            text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return text
     }

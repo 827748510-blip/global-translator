@@ -14,7 +14,7 @@ public enum GTSpacing {
 /// Corner radii (see DESIGN.md §3).
 public enum GTRadius {
     public static let row: CGFloat = 6
-    public static let card: CGFloat = 10
+    public static let card: CGFloat = 12
     /// 划词与截图结果浮窗的外框圆角；窗口覆盖贴片圆角请用 `GTOverlayMetrics.patchCornerRadius`。
     public static let overlay: CGFloat = 8
 }
@@ -88,7 +88,7 @@ public enum GTControlMetrics {
     public static let settingLabelWidth: CGFloat = 72
     public static let sectionSpacing: CGFloat = 8
     public static let cardHorizontalPadding: CGFloat = 12
-    public static let cardVerticalPadding: CGFloat = 10
+    public static let cardVerticalPadding: CGFloat = 12
     public static let segmentHeight: CGFloat = 28
 }
 
@@ -126,7 +126,7 @@ public enum GTSelectionMetrics {
     public static let maxOriginalLines = 2
     public static let modePickerHeight: CGFloat = 32
     public static let actionRowHeight: CGFloat = 32
-    public static let horizontalPadding: CGFloat = 14
+    public static let horizontalPadding: CGFloat = 16
     public static let verticalPadding: CGFloat = 12
     /// Original ↔ result. Tighter than the section gap so the pair reads as one block.
     public static let textBlockSpacing: CGFloat = GTSpacing.xxSmall

@@ -42,6 +42,32 @@ public enum CodeSnippetDetector {
         detect(text) != nil
     }
 
+    /// Distinguishes natural-language prompts that mention an inline symbol
+    /// (for example "把 getUser() 改成异步") from pure code snippets so the
+    /// prompt-optimization button remains available.
+    public static func isMostlyNaturalLanguagePrompt(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\n") else { return false }
+        if trimmed.hasPrefix("//") || trimmed.hasPrefix("#") || trimmed.hasPrefix("/*") {
+            return false
+        }
+        if trimmed.contains("{") || trimmed.contains("}") || trimmed.contains(";") {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        let codeDeclarationPrefixes = ["func ", "def ", "function ", "class ", "struct ", "const ", "let ", "var ", "import ", "select "]
+        if codeDeclarationPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return false
+        }
+        let cjkCount = trimmed.unicodeScalars.reduce(into: 0) { count, scalar in
+            let v = scalar.value
+            if (0x3400...0x4DBF).contains(v) || (0x4E00...0x9FFF).contains(v) {
+                count += 1
+            }
+        }
+        return cjkCount >= 6
+    }
+
     public static func detect(_ text: String) -> CodeSnippetDetection? {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard value.count >= 2,

@@ -18,16 +18,24 @@ install -m 0755 "$binary_dir/global-translator" "$bundle/Contents/MacOS/global-t
 cp packaging/Info.plist "$bundle/Contents/Info.plist"
 swift scripts/make-app-icon.swift "$bundle/Contents/Resources/AppIcon.icns"
 # Sign with Hardened Runtime (--options runtime). Ad-hoc ("-") stays supported
-# for local builds, while Developer ID / local dev certs gain timestamping and
-# optional entitlements.
+# for local builds without requiring restricted entitlements, while Developer ID
+# / local dev certificates gain timestamping and default entitlements.
 codesign_identity="${CODESIGN_IDENTITY:--}"
 codesign_args=(--force --options runtime --sign "$codesign_identity")
+entitlements_path="${CODESIGN_ENTITLEMENTS:-}"
 if [[ "$codesign_identity" != "-" ]]; then
     codesign_args+=(--timestamp)
+    if [[ -z "$entitlements_path" && -f "$project_dir/packaging/GlobalTranslator.entitlements" ]]; then
+        entitlements_path="$project_dir/packaging/GlobalTranslator.entitlements"
+    fi
 fi
-if [[ -n "${CODESIGN_ENTITLEMENTS:-}" ]]; then
-    codesign_args+=(--entitlements "$CODESIGN_ENTITLEMENTS")
+if [[ -n "$entitlements_path" ]]; then
+    codesign_args+=(--entitlements "$entitlements_path")
 fi
 codesign "${codesign_args[@]}" "$bundle"
 codesign --verify --strict "$bundle"
+# Ensure user log directory exists with strict 0700 permissions if already initialized.
+if [[ -d "$HOME/Library/Logs/GlobalTranslator" && ! -L "$HOME/Library/Logs/GlobalTranslator" ]]; then
+    chmod 0700 "$HOME/Library/Logs/GlobalTranslator"
+fi
 printf '%s\n' "$bundle"

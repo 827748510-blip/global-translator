@@ -5,6 +5,7 @@ import GlobalTranslatorCore
 final class DesktopApplicationDelegate: NSObject, NSApplicationDelegate {
     private let controller: ApplicationController
     private let onQuit: @MainActor () -> Void
+    private var quitRequested = false
 
     init(controller: ApplicationController, onQuit: @escaping @MainActor () -> Void) {
         self.controller = controller
@@ -23,7 +24,7 @@ final class DesktopApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        onQuit()
+        triggerQuitOnce()
         return .terminateCancel // The runner flushes configuration and removes its socket/PID.
     }
 
@@ -86,5 +87,11 @@ final class DesktopApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openSettings() { controller.showSettings() }
-    @objc private func requestQuit() { onQuit() }
+    @objc private func requestQuit() { triggerQuitOnce() }
+
+    private func triggerQuitOnce() {
+        guard !quitRequested else { return }
+        quitRequested = true
+        onQuit()
+    }
 }

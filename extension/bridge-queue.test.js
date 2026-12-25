@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
+const assert = require("node:assert/strict");
 const { createBridgeQueue } = require("./bridge-queue");
 
 function assertEqual(actual, expected, label) {
@@ -66,6 +67,65 @@ function assertEqual(actual, expected, label) {
   releaseCap();
   await capHold;
   assertEqual(capRan.join(","), "hold", "only in-flight job executes after overflow & tab cancel");
+
+  // P2-7: cancelByTab aborts in-flight AbortController signal and frees serial slot immediately.
+  const abortQueue = createBridgeQueue();
+  let abortedSignal = null;
+  let startedResolve;
+  const started = new Promise((resolve) => { startedResolve = resolve; });
+  const inFlight = abortQueue.enqueue((signal) => new Promise((resolve, reject) => {
+    abortedSignal = signal;
+    startedResolve();
+    signal.addEventListener("abort", () => reject(new Error("aborted")));
+  }), "page", 42);
+  let nextRan = false;
+  const nextJob = abortQueue.enqueue(() => {
+    nextRan = true;
+    return "next-ok";
+  }, "page", 43);
+  await started;
+  assert.equal(abortedSignal.aborted, false, "signal starts not aborted");
+  assert.equal(abortQueue.cancelByTab(42), 1, "cancelByTab aborts sole-owner active job");
+  assert.equal(abortedSignal.aborted, true, "in-flight signal is aborted immediately");
+  await assert.rejects(inFlight, /aborted/);
+  assert.equal(await nextJob, "next-ok", "next queued job runs immediately after abort");
+  assert.equal(nextRan, true);
+
+  // P1-EXT-5: multi-tab shared job survives single-tab cancellation until all tabs detach.
+  const sharedQueue = createBridgeQueue();
+  let sharedSignal = null;
+  let sharedResolve;
+  let sharedStartedResolve;
+  const sharedStarted = new Promise((resolve) => { sharedStartedResolve = resolve; });
+  const sharedJob = sharedQueue.enqueue((signal) => new Promise((resolve, reject) => {
+    sharedSignal = signal;
+    sharedResolve = resolve;
+    sharedStartedResolve();
+    signal.addEventListener("abort", () => reject(new Error("shared-aborted")));
+  }), "page", 100);
+  sharedQueue.attachTab(sharedJob, 200);
+  await sharedStarted;
+  assert.equal(sharedQueue.cancelByTab(100), 0, "cancelling tab 100 does not abort shared job still needed by tab 200");
+  assert.equal(sharedSignal.aborted, false, "shared signal remains active while tab 200 waits");
+  sharedResolve("shared-result");
+  assert.equal(await sharedJob, "shared-result");
+
+  // Cancelling both shared tabs aborts the in-flight job.
+  let bothSignal = null;
+  let bothStartedResolve;
+  const bothStarted = new Promise((resolve) => { bothStartedResolve = resolve; });
+  const bothJob = sharedQueue.enqueue((signal) => new Promise((_resolve, reject) => {
+    bothSignal = signal;
+    bothStartedResolve();
+    signal.addEventListener("abort", () => reject(new Error("both-aborted")));
+  }), "page", 300);
+  sharedQueue.attachTab(bothJob, 301);
+  await bothStarted;
+  assert.equal(sharedQueue.detachTab(bothJob, 300), false, "first detach keeps job alive");
+  assert.equal(bothSignal.aborted, false);
+  assert.equal(sharedQueue.detachTab(bothJob, 301), true, "last detach aborts in-flight job");
+  assert.equal(bothSignal.aborted, true);
+  await assert.rejects(bothJob, /both-aborted/);
 
   console.log("extension/bridge-queue.test.js ok");
 })().catch((error) => {

@@ -13,25 +13,35 @@
   const NO_TRANSLATE_SELECTOR = '[translate="no"], [translate="NO"], .notranslate, [data-notranslate]';
   // Keep this aligned with TranslationCoordinator.localPageTextBatchSize.
   const CHUNK_SIZE = 3;
-  const MAX_PER_ROUND = 200;
+  const MAX_PER_ROUND = 120;
+  const MAX_DEFERRED_PER_ROUND = 12;
   const MAX_ROUNDS = 5;
   const OBSERVER_DEBOUNCE_MS = 800;
+  const SCROLL_THROTTLE_MS = 250;
+  const ELIGIBILITY_CACHE_MS = 1200;
   const RETRY_INITIAL_MS = 1500;
   const RETRY_MAX_MS = 15000;
   const MAX_TEXT_CACHE = 2000;
+  const MAX_SHADOW_DEPTH = 6;
 
-  // id -> { node, source, translation, retryUntil }
+  // id -> { node, source, translation, sourceLanguage, retryUntil }
   const store = { entries: new Map(), next: 0 };
   const nodeIds = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+  const eligibilityCache = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+  const observedOffscreen = typeof WeakSet !== "undefined" ? new WeakSet() : null;
   const textCache = new Map();
   let enabled = true;
   let running = false;
   let mutatingOwnDom = false;
   let observer = null;
+  let intersectionObserver = null;
+  let scrollBound = false;
+  let scrollThrottleTimer = null;
   let debounceTimer = null;
   let retryTimer = null;
   let retryDelay = RETRY_INITIAL_MS;
   let retryPending = false;
+  let layoutEpoch = 0;
 
   function textOf(node) {
     return (node.nodeValue || "").trim();
@@ -110,18 +120,45 @@
     return false;
   }
 
-  function measureEligibility(element) {
+  function measureEligibility(element, now) {
+    if (eligibilityCache) {
+      const cached = eligibilityCache.get(element);
+      if (cached && (now - cached.ts) < ELIGIBILITY_CACHE_MS) {
+        if (cached.result === null) return null;
+        if (cached.epoch === layoutEpoch) return cached.result;
+      }
+    }
     const rect = element.getBoundingClientRect();
-    if (rect.width < 4 || rect.height < 4) return null;
+    if (rect.width < 4 || rect.height < 4) {
+      if (eligibilityCache) eligibilityCache.set(element, { ts: now, epoch: layoutEpoch, result: null });
+      return null;
+    }
     const style = getComputedStyle(element);
-    if (style.visibility === "hidden" || style.display === "none" || Number(style.opacity) === 0) return null;
+    if (style.visibility === "hidden" || style.display === "none" || Number(style.opacity) === 0) {
+      if (eligibilityCache) eligibilityCache.set(element, { ts: now, epoch: layoutEpoch, result: null });
+      return null;
+    }
     if (typeof GlobalTranslatorTextFilter.isIconFontFamily === "function" &&
         GlobalTranslatorTextFilter.isIconFontFamily(style.fontFamily)) {
+      if (eligibilityCache) eligibilityCache.set(element, { ts: now, epoch: layoutEpoch, result: null });
       return null;
     }
     const vh = typeof window !== "undefined" ? (window.innerHeight || 0) : 0;
-    const inViewport = vh <= 0 || (rect.bottom >= 0 && rect.top <= vh);
-    return { inViewport };
+    const hasVerticalCoords = Number.isFinite(rect.top) && Number.isFinite(rect.bottom);
+    const inViewport = vh <= 0 || !hasVerticalCoords || (rect.bottom >= 0 && rect.top <= vh);
+    const nearViewport = vh <= 0 || !hasVerticalCoords || (rect.bottom >= -vh * 0.5 && rect.top <= vh * 2.0);
+    const result = { inViewport, nearViewport };
+    if (eligibilityCache) eligibilityCache.set(element, { ts: now, epoch: layoutEpoch, result });
+    return result;
+  }
+
+  function observeOffscreenElement(element) {
+    if (!intersectionObserver || !element || !observedOffscreen) return;
+    if (observedOffscreen.has(element)) return;
+    try {
+      observedOffscreen.add(element);
+      intersectionObserver.observe(element);
+    } catch (_error) {}
   }
 
   function pruneDisconnectedEntries() {
@@ -149,18 +186,18 @@
       if (existing && store.entries.has(existing)) return existing;
       const id = String(store.next++);
       nodeIds.set(node, id);
-      store.entries.set(id, { node, source: null, translation: null, retryUntil: 0 });
+      store.entries.set(id, { node, source: null, translation: null, sourceLanguage: undefined, retryUntil: 0 });
       return id;
     }
     for (const [id, entry] of store.entries) {
       if (entry.node === node) return id;
     }
     const id = String(store.next++);
-    store.entries.set(id, { node, source: null, translation: null, retryUntil: 0 });
+    store.entries.set(id, { node, source: null, translation: null, sourceLanguage: undefined, retryUntil: 0 });
     return id;
   }
 
-  function makeWalker(root) {
+  function makeWalker(root, onShadowRoot) {
     const canFilterElements = typeof NodeFilter !== "undefined" &&
       typeof NodeFilter.SHOW_ELEMENT === "number" &&
       typeof NodeFilter.FILTER_REJECT === "number" &&
@@ -192,12 +229,35 @@
             ) {
               return NodeFilter.FILTER_REJECT;
             }
+            if (node.shadowRoot && typeof onShadowRoot === "function") {
+              onShadowRoot(node.shadowRoot);
+            }
             return NodeFilter.FILTER_SKIP;
           }
           return NodeFilter.FILTER_ACCEPT;
         }
       }
     );
+  }
+
+  function parentElementOf(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    if (node.parentNode && node.parentNode.host) return node.parentNode.host;
+    return null;
+  }
+
+  function filterSegmentsForSimplifiedPage(segments, sourceLanguage) {
+    const kept = [];
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (GlobalTranslatorTextFilter.shouldSendForPageTranslate(seg.source, sourceLanguage, { likelySimplifiedChinesePage: true })) {
+        kept.push(seg);
+      } else if (seg.item) {
+        seg.item.remaining--;
+      }
+    }
+    return kept;
   }
 
   // Two-phase extract: read DOM & collect cached re-applications first, then
@@ -209,84 +269,159 @@
     const cacheReapply = [];
     const samples = [];
     const root = document.body || document.documentElement;
-    if (!root) return [];
-    const walker = makeWalker(root);
-    let node;
-    while ((node = walker.nextNode())) {
-      const text = textOf(node);
-      if (text.length < 2) continue;
-      const existingEntry = peekEntry(node);
-      if (samples.length < 60 && !shouldSkipElement(node.parentElement, text)) {
-        const sampleText = existingEntry && existingEntry.translation === text && existingEntry.source
-          ? existingEntry.source
-          : text;
-        samples.push(sampleText);
-      }
-      if (existingEntry) {
-        if (existingEntry.translation === text) continue;
-        if (existingEntry.source === text && existingEntry.translation) {
-          cacheReapply.push({ node, text, translation: existingEntry.translation });
+    if (!root) return { segments: [], effectiveSourceLanguage: sourceLanguage };
+
+    const rootQueue = [{ node: root, depth: 0 }];
+    const visitedRoots = new Set([root]);
+    let stopScanning = false;
+
+    while (rootQueue.length > 0 && !stopScanning) {
+      const current = rootQueue.shift();
+      const walker = makeWalker(current.node, (shadowRoot) => {
+        if (!shadowRoot || current.depth >= MAX_SHADOW_DEPTH || visitedRoots.has(shadowRoot)) return;
+        visitedRoots.add(shadowRoot);
+        rootQueue.push({ node: shadowRoot, depth: current.depth + 1 });
+      });
+      let node;
+      while ((node = walker.nextNode())) {
+        const text = textOf(node);
+        if (text.length < 2) continue;
+        const parentEl = parentElementOf(node);
+        const existingEntry = peekEntry(node);
+        if (samples.length < 60 && !shouldSkipElement(parentEl, text)) {
+          const sampleText = existingEntry && existingEntry.translation === text && existingEntry.source
+            ? existingEntry.source
+            : text;
+          samples.push(sampleText);
+        }
+        if (existingEntry) {
+          const sameLang = existingEntry.sourceLanguage === sourceLanguage;
+          if (sameLang) {
+            if (existingEntry.translation === text) continue;
+            if (existingEntry.source === text && existingEntry.translation) {
+              cacheReapply.push({
+                node,
+                text,
+                translation: existingEntry.translation,
+                sources: [text]
+              });
+              continue;
+            }
+            if (existingEntry.source === text) continue;
+            if (existingEntry.retryUntil && now < existingEntry.retryUntil) continue;
+          } else {
+            if (existingEntry.source && existingEntry.translation === text) {
+              // Language tag changed while node holds old translation; restore before re-evaluating.
+              mutatingOwnDom = true;
+              try {
+                node.nodeValue = node.nodeValue.replace(existingEntry.translation, () => existingEntry.source);
+              } finally {
+                drainOwnMutations();
+                mutatingOwnDom = false;
+              }
+            }
+            existingEntry.source = null;
+            existingEntry.translation = null;
+            existingEntry.sourceLanguage = sourceLanguage;
+            existingEntry.retryUntil = 0;
+          }
+        }
+        const currentText = textOf(node);
+        if (currentText.length < 2) continue;
+        if (shouldSkipElement(parentEl, currentText)) continue;
+
+        const parts = currentText.split(/(\r\n|[\n\r\u2028\u2029])/);
+        const segments = [];
+        for (let index = 0; index < parts.length; index += 2) {
+          const source = parts[index].trim();
+          if (GlobalTranslatorTextFilter.shouldSendForPageTranslate(source, sourceLanguage)) {
+            segments.push({ index, source });
+          }
+        }
+        if (segments.length === 0) continue;
+
+        const layout = measureEligibility(parentEl, now);
+        if (!layout) continue;
+
+        const id = nodeId(node);
+        const entry = store.entries.get(id);
+        let allCached = true;
+        for (let i = 0; i < segments.length; i++) {
+          const cached = cacheGet((sourceLanguage || "") + "\0" + segments[i].source);
+          if (!cached) {
+            allCached = false;
+            break;
+          }
+        }
+        if (allCached) {
+          for (let i = 0; i < segments.length; i++) {
+            const seg = segments[i];
+            const cached = cacheGet((sourceLanguage || "") + "\0" + seg.source);
+            parts[seg.index] = parts[seg.index].replace(seg.source, () => cached);
+          }
+          const translated = parts.join("");
+          entry.source = currentText;
+          entry.translation = translated === currentText ? null : translated;
+          entry.sourceLanguage = sourceLanguage;
+          entry.retryUntil = 0;
+          if (entry.translation) {
+            cacheReapply.push({
+              node,
+              text: currentText,
+              translation: entry.translation,
+              sources: segments.map((s) => s.source)
+            });
+          }
           continue;
         }
-        if (existingEntry.source === text) continue;
-        if (existingEntry.retryUntil && now < existingEntry.retryUntil) continue;
-      }
-      if (shouldSkipElement(node.parentElement, text)) continue;
 
-      const parts = text.split(/(\r\n|[\n\r\u2028\u2029])/);
-      const segments = [];
-      for (let index = 0; index < parts.length; index += 2) {
-        const source = parts[index].trim();
-        if (GlobalTranslatorTextFilter.shouldSendForPageTranslate(source, sourceLanguage)) {
-          segments.push({ index, source });
+        if (!layout.inViewport) {
+          if (!layout.nearViewport || deferredResults.length >= MAX_DEFERRED_PER_ROUND) {
+            observeOffscreenElement(parentEl);
+            continue;
+          }
         }
-      }
-      if (segments.length === 0) continue;
 
-      const layout = measureEligibility(node.parentElement);
-      if (!layout) continue;
-
-      const id = nodeId(node);
-      const entry = store.entries.get(id);
-      let allCached = true;
-      for (let i = 0; i < segments.length; i++) {
-        const cached = cacheGet((sourceLanguage || "") + "\0" + segments[i].source);
-        if (!cached) {
-          allCached = false;
+        const item = { id, text: currentText, parts, remaining: segments.length, retry: false };
+        const target = layout.inViewport ? viewportResults : deferredResults;
+        for (const segment of segments) {
+          target.push({ item, ...segment });
+        }
+        if (viewportResults.length >= MAX_PER_ROUND) {
+          stopScanning = true;
           break;
         }
       }
-      if (allCached) {
-        for (let i = 0; i < segments.length; i++) {
-          const seg = segments[i];
-          const cached = cacheGet((sourceLanguage || "") + "\0" + seg.source);
-          parts[seg.index] = parts[seg.index].replace(seg.source, () => cached);
-        }
-        const translated = parts.join("");
-        entry.source = text;
-        entry.translation = translated === text ? null : translated;
-        entry.retryUntil = 0;
-        if (entry.translation) {
-          cacheReapply.push({ node, text, translation: entry.translation });
-        }
-        continue;
-      }
+    }
 
-      const item = { id, text, parts, remaining: segments.length, retry: false };
-      const target = layout.inViewport ? viewportResults : deferredResults;
-      for (const segment of segments) {
-        target.push({ item, ...segment });
+    const likelySimplified =
+      typeof GlobalTranslatorTextFilter.isLikelySimplifiedChinesePage === "function" &&
+      GlobalTranslatorTextFilter.isLikelySimplifiedChinesePage(samples, sourceLanguage);
+
+    let effectiveSourceLanguage = sourceLanguage;
+    let finalViewport = viewportResults;
+    let finalDeferred = deferredResults;
+    let finalCacheReapply = cacheReapply;
+
+    if (likelySimplified) {
+      if (typeof GlobalTranslatorTextFilter.isForeignCJKPage === "function" &&
+          GlobalTranslatorTextFilter.isForeignCJKPage(sourceLanguage)) {
+        effectiveSourceLanguage = undefined;
       }
-      if (viewportResults.length >= MAX_PER_ROUND) break;
+      finalViewport = filterSegmentsForSimplifiedPage(viewportResults, sourceLanguage);
+      finalDeferred = filterSegmentsForSimplifiedPage(deferredResults, sourceLanguage);
+      finalCacheReapply = cacheReapply.filter((entry) => {
+        const sources = Array.isArray(entry.sources) ? entry.sources : [entry.text];
+        return sources.some((src) =>
+          GlobalTranslatorTextFilter.shouldSendForPageTranslate(src, sourceLanguage, { likelySimplifiedChinesePage: true })
+        );
+      });
     }
-    if (typeof GlobalTranslatorTextFilter.isLikelySimplifiedChinesePage === "function" &&
-        GlobalTranslatorTextFilter.isLikelySimplifiedChinesePage(samples, sourceLanguage)) {
-      return [];
-    }
-    if (cacheReapply.length > 0) {
+
+    if (finalCacheReapply.length > 0) {
       mutatingOwnDom = true;
       try {
-        for (const item of cacheReapply) {
+        for (const item of finalCacheReapply) {
           item.node.nodeValue = item.node.nodeValue.replace(item.text, () => item.translation);
         }
       } finally {
@@ -294,11 +429,18 @@
         mutatingOwnDom = false;
       }
     }
-    if (viewportResults.length >= MAX_PER_ROUND) {
-      return viewportResults.slice(0, MAX_PER_ROUND);
+
+    if (finalViewport.length >= MAX_PER_ROUND) {
+      return {
+        segments: finalViewport.slice(0, MAX_PER_ROUND),
+        effectiveSourceLanguage
+      };
     }
-    const remainingCapacity = MAX_PER_ROUND - viewportResults.length;
-    return viewportResults.concat(deferredResults.slice(0, remainingCapacity));
+    const deferredQuota = Math.min(MAX_DEFERRED_PER_ROUND, MAX_PER_ROUND - finalViewport.length);
+    return {
+      segments: finalViewport.concat(finalDeferred.slice(0, deferredQuota)),
+      effectiveSourceLanguage
+    };
   }
 
   function translateChunk(texts, sourceLanguage) {
@@ -316,9 +458,10 @@
     });
   }
 
-  function apply(segments, translations, retryIndexes, sourceLanguage) {
+  function apply(segments, translations, retryIndexes, sourceLanguage, cacheLanguage) {
     const retry = new Set(retryIndexes || []);
     const writes = [];
+    const cacheLang = cacheLanguage !== undefined ? cacheLanguage : sourceLanguage;
     for (let i = 0; i < segments.length; i++) {
       const { item, index, source } = segments[i];
       const rawTranslation = translations[i];
@@ -326,8 +469,8 @@
       if (retry.has(i)) {
         item.retry = true;
       } else if (translation) {
-        if (sourceLanguage !== undefined) {
-          cacheSet((sourceLanguage || "") + "\0" + source, translation);
+        if (cacheLang !== undefined) {
+          cacheSet((cacheLang || "") + "\0" + source, translation);
         } else {
           cacheSet("\0" + source, translation);
         }
@@ -346,6 +489,7 @@
       const translated = item.parts.join("");
       entry.source = item.text;
       entry.translation = translated === item.text ? null : translated;
+      entry.sourceLanguage = cacheLang;
       entry.retryUntil = 0;
       if (entry.translation) {
         writes.push({ node, original: item.text, translated });
@@ -364,7 +508,7 @@
     }
   }
 
-  function restoreAll() {
+  function restoreAll(resetEntries) {
     mutatingOwnDom = true;
     try {
       for (const [id, entry] of store.entries) {
@@ -376,10 +520,25 @@
         if (entry.source && entry.translation && textOf(node) === entry.translation) {
           node.nodeValue = node.nodeValue.replace(entry.translation, () => entry.source);
         }
+        if (resetEntries) {
+          entry.source = null;
+          entry.translation = null;
+          entry.sourceLanguage = undefined;
+          entry.retryUntil = 0;
+        }
       }
     } finally {
       drainOwnMutations();
       mutatingOwnDom = false;
+    }
+  }
+
+  function clearAllCaches() {
+    textCache.clear();
+    restoreAll(true);
+    if (enabled && document.visibilityState === "visible") {
+      retryDelay = RETRY_INITIAL_MS;
+      scheduleRun();
     }
   }
 
@@ -423,17 +582,19 @@
       for (let round = 0; round < MAX_ROUNDS; round++) {
         if (!enabled || document.visibilityState !== "visible") break;
         const sourceLanguage = pageLanguage();
-        const segments = extract(sourceLanguage);
+        const extracted = extract(sourceLanguage);
+        const segments = extracted.segments;
+        const requestLanguage = extracted.effectiveSourceLanguage;
         if (segments.length === 0) break;
         for (let offset = 0; offset < segments.length; offset += CHUNK_SIZE) {
           const chunk = segments.slice(offset, offset + CHUNK_SIZE);
-          const result = await translateChunkDedup(chunk, sourceLanguage);
+          const result = await translateChunkDedup(chunk, requestLanguage);
           if (!enabled || document.visibilityState !== "visible") return;
           if (!result) {
             retryPending = true;
             return;
           }
-          apply(chunk, result.translations, result.retry, sourceLanguage);
+          apply(chunk, result.translations, result.retry, requestLanguage, sourceLanguage);
           if (result.retry.length > 0) {
             retryPending = true;
           }
@@ -455,6 +616,21 @@
     debounceTimer = setTimeout(run, OBSERVER_DEBOUNCE_MS);
   }
 
+  function onScrollOrResize() {
+    layoutEpoch++;
+    if (!enabled || document.visibilityState !== "visible") return;
+    if (scrollThrottleTimer) return;
+    scrollThrottleTimer = setTimeout(() => {
+      scrollThrottleTimer = null;
+      if (!enabled || document.visibilityState !== "visible") return;
+      if (running) {
+        scheduleRun();
+      } else {
+        run();
+      }
+    }, SCROLL_THROTTLE_MS);
+  }
+
   function scheduleRetry() {
     if (!enabled || retryTimer) return;
     const delay = retryDelay;
@@ -470,18 +646,56 @@
   }
 
   function startObserver() {
-    if (observer) return;
-    observer = new MutationObserver(scheduleRun);
-    observer.observe(document.body || document.documentElement, {
-      childList: true,
-      subtree: true,
-      characterData: true
-    });
+    if (!observer) {
+      observer = new MutationObserver(scheduleRun);
+      observer.observe(document.body || document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true
+      });
+    }
+    if (!intersectionObserver && typeof IntersectionObserver === "function") {
+      try {
+        intersectionObserver = new IntersectionObserver((entries) => {
+          let anyVisible = false;
+          for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            if (entry && entry.isIntersecting) {
+              anyVisible = true;
+              try { intersectionObserver.unobserve(entry.target); } catch (_error) {}
+              if (observedOffscreen) observedOffscreen.delete(entry.target);
+            }
+          }
+          if (anyVisible && enabled && document.visibilityState === "visible") {
+            layoutEpoch++;
+            scheduleRun();
+          }
+        }, { rootMargin: "300px 0px" });
+      } catch (_error) {
+        intersectionObserver = null;
+      }
+    }
+    if (!scrollBound && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      scrollBound = true;
+      window.addEventListener("scroll", onScrollOrResize, { capture: true, passive: true });
+      window.addEventListener("resize", onScrollOrResize, { passive: true });
+    }
   }
 
   function stopObserver() {
     if (observer) observer.disconnect();
     observer = null;
+    if (intersectionObserver) {
+      try { intersectionObserver.disconnect(); } catch (_error) {}
+      intersectionObserver = null;
+    }
+    if (scrollBound && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      scrollBound = false;
+      window.removeEventListener("scroll", onScrollOrResize, { capture: true });
+      window.removeEventListener("resize", onScrollOrResize);
+    }
+    if (scrollThrottleTimer) clearTimeout(scrollThrottleTimer);
+    scrollThrottleTimer = null;
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = null;
     if (retryTimer) clearTimeout(retryTimer);
@@ -506,13 +720,36 @@
       run();
     } else {
       stopObserver();
-      restoreAll();
+      restoreAll(false);
     }
   });
+
+  if (chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === "function") {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (!message || typeof message !== "object") return false;
+      if (message.type === "clear-cache") {
+        clearAllCaches();
+        if (typeof sendResponse === "function") sendResponse({ ok: true });
+        return false;
+      }
+      return false;
+    });
+  }
 
   document.addEventListener("visibilitychange", () => {
     if (!enabled || document.visibilityState !== "visible") return;
     retryDelay = RETRY_INITIAL_MS;
     scheduleRun();
   });
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", () => {
+      stopObserver();
+      try {
+        chrome.runtime.sendMessage({ type: "cancel-tab" }, () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        });
+      } catch (_error) {}
+    });
+  }
 })();

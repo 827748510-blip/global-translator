@@ -7,10 +7,10 @@ import GlobalTranslatorEngine
 
 actor RecordingBackend: TranslationBackend {
     let kind: BackendKind
-    private let handler: @Sendable (TranslationRequest, [VisionTranslationImage]) -> TranslationResult
+    private let handler: @Sendable (TranslationRequest) -> TranslationResult
     private(set) var requests: [TranslationRequest] = []
 
-    init(kind: BackendKind, handler: @escaping @Sendable (TranslationRequest, [VisionTranslationImage]) -> TranslationResult) {
+    init(kind: BackendKind, handler: @escaping @Sendable (TranslationRequest) -> TranslationResult) {
         self.kind = kind
         self.handler = handler
     }
@@ -19,7 +19,7 @@ actor RecordingBackend: TranslationBackend {
 
     func translate(_ request: TranslationRequest) async throws -> TranslationResult {
         requests.append(request)
-        return handler(request, [])
+        return handler(request)
     }
 }
 
@@ -162,10 +162,9 @@ func makeEngineTestImage() -> CGImage {
     return context.makeImage()!
 }
 
-actor VisionRecordingBackend: TranslationBackend, VisionTranslationBackend {
+actor CountingTextBackend: TranslationBackend {
     let kind: BackendKind
     private(set) var textRequestCount = 0
-    private(set) var visionRequests: [[VisionTranslationImage]] = []
 
     init(kind: BackendKind) { self.kind = kind }
 
@@ -177,13 +176,6 @@ actor VisionRecordingBackend: TranslationBackend, VisionTranslationBackend {
         textRequestCount += 1
         return TranslationResult(windowRevision: request.windowRevision, translations: request.items.map {
             Translation(segmentId: $0.id, simplifiedChineseText: "文本")
-        })
-    }
-
-    func translate(_ request: TranslationRequest, images: [VisionTranslationImage]) async throws -> TranslationResult {
-        visionRequests.append(images)
-        return TranslationResult(windowRevision: request.windowRevision, translations: request.items.map {
-            Translation(segmentId: $0.id, simplifiedChineseText: "视觉")
         })
     }
 }

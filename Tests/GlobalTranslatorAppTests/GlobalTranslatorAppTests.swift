@@ -136,7 +136,7 @@ struct ApplicationControllerTests {
         let backend = try factory.makeBackend(kind: .local, configuration: AppConfiguration(backend: .local, localModel: "test"), credentials: RecordingCredentialStore(value: nil))
         let first = TranslationRequest(windowRevision: 1, items: [TranslationItem(id: UUID(), sourceText: "hello")])
         let firstTask = Task { try? await backend.translate(first) }
-        for _ in 0..<200 where await transport.calls == 0 { await Task.yield() }
+        try await waitForCapture { await transport.calls > 0 }
         firstTask.cancel()
         _ = await firstTask.value
         let second = TranslationRequest(windowRevision: 2, items: [TranslationItem(id: UUID(), sourceText: "hello")])
@@ -153,7 +153,7 @@ struct ApplicationControllerTests {
         let first = TranslationRequest(windowRevision: 1, items: [TranslationItem(id: UUID(), sourceText: "hello")])
         let second = TranslationRequest(windowRevision: 2, items: [TranslationItem(id: UUID(), sourceText: "hello")])
         let firstTask = Task { try? await backend.translate(first) }
-        for _ in 0..<200 where await transport.calls == 0 { await Task.yield() }
+        try await waitForCapture { await transport.calls > 0 }
         let secondTask = Task { try await backend.translate(second) }
         firstTask.cancel()
         let result = try await secondTask.value
@@ -212,7 +212,7 @@ struct ApplicationControllerTests {
         monitor.emit(ActiveWindowDescriptor(pid: 42, bundleIdentifier: "qa", frame: CGRect(x: 0, y: 0, width: 800, height: 600), revision: 1))
         try await Task.sleep(for: .milliseconds(20))
         monitor.emit(ActiveWindowDescriptor(pid: 42, bundleIdentifier: "qa", frame: CGRect(x: 100, y: 0, width: 800, height: 600), revision: 2))
-        try await Task.sleep(for: .milliseconds(180))
+        try await waitForCapture { !(await capture.revisions.isEmpty) }
         #expect(await capture.revisions == [2])
         await controller.stop()
     }
@@ -234,9 +234,10 @@ struct ApplicationControllerTests {
     func protectedCaptureRecoversWithoutAXNotificationUnlessStopped(stopBeforeRecovery: Bool) async throws {
         let permission = FakePermissionController(snapshot: .allGranted)
         let monitor = FakeWindowMonitor()
+        let logger = RecordingLogger()
         let controller = ApplicationController(
             paths: try RuntimePaths(validatingRoot: temporaryRoot()),
-            components: makeComponents(permission: permission, monitor: monitor, capture: CaptureErrorPipeline(error: .protected(.secureInput)))
+            components: makeComponents(permission: permission, monitor: monitor, capture: CaptureErrorPipeline(error: .protected(.secureInput)), logger: logger)
         )
         try await controller.start()
         await waitForStartupHealthCheck(controller)
@@ -244,11 +245,16 @@ struct ApplicationControllerTests {
         let initialStarts = monitor.startCount
         permission.update(PermissionSnapshot(accessibilityTrusted: true, screenCaptureAuthorized: true, secureInputEnabled: true, sessionLocked: false))
         monitor.emit(ActiveWindowDescriptor(pid: 42, bundleIdentifier: "qa", frame: CGRect(x: 0, y: 0, width: 800, height: 600), revision: 1))
-        try await Task.sleep(for: .milliseconds(450))
+        try await waitForCapture { logger.records.contains { $0.0 == "capture_protected" } }
+        try await Task.sleep(for: .milliseconds(300))
         #expect(monitor.startCount == initialStarts)
         if stopBeforeRecovery { controller.session?.stop() }
         permission.update(.allGranted)
-        try await Task.sleep(for: .milliseconds(500))
+        if stopBeforeRecovery {
+            try await Task.sleep(for: .milliseconds(500))
+        } else {
+            try await waitForCapture { monitor.startCount == initialStarts + 1 }
+        }
         #expect(monitor.startCount == initialStarts + (stopBeforeRecovery ? 0 : 1))
         await controller.stop()
     }
@@ -307,7 +313,7 @@ struct ApplicationControllerTests {
             await completion.markCompleted()
         }
         await gate.waitUntilStarted()
-        for _ in 0..<20 { await Task.yield() }
+        try await waitForCapture { await completion.completed }
 
         #expect(await completion.completed)
 
@@ -337,7 +343,7 @@ struct ApplicationControllerTests {
         await controller.stop()
         await gate.release(BackendHealth(status: .healthy, message: "ok"))
         try await startTask.value
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(20))
 
         #expect(!controller.started)
         #expect(!controller.viewModel.backendReady)
@@ -449,7 +455,7 @@ struct ApplicationControllerTests {
         controller.requestPermission(.accessibility)
         try await Task.sleep(for: .milliseconds(150))
         permission.update(.allGranted)
-        try await Task.sleep(for: .milliseconds(200))
+        try await waitForCapture { controller.viewModel.permissionSnapshot.accessibilityTrusted }
 
         #expect(controller.viewModel.permissionSnapshot.accessibilityTrusted)
         #expect(permission.accessibilityRequestCount == 1)
@@ -947,10 +953,11 @@ struct ApplicationControllerTests {
         controller.viewModel.backendReady = true
 
         controller.setAutomaticTranslation(true)
-        for _ in 0..<10 { await Task.yield() }
+        try await waitForCapture { controller.automaticEnableTask == nil }
 
         #expect(monitor.startCount == 0)
         #expect(!controller.viewModel.isAutomaticTranslationEnabled)
+        await controller.stop()
     }
 
     @Test
@@ -1004,7 +1011,7 @@ struct ApplicationControllerTests {
         await gate.release(BackendHealth(status: .unavailable, message: "cold"))
         controller.setAutomaticTranslation(true)
         // The failure path is the only place that restores the saved intent.
-        try await waitForCapture(timeout: 2) { controller.configuration.autoTranslateEnabled }
+        try await waitForCapture(timeout: 5) { controller.configuration.autoTranslateEnabled }
         #expect(!controller.viewModel.isAutomaticTranslationEnabled)
         #expect(controller.configuration.autoTranslateEnabled)
         #expect(monitor.startCount == 0)
@@ -1084,17 +1091,18 @@ struct ApplicationControllerTests {
     func missingOrProtectedWindowKeepsAnEnabledSessionListening() async throws {
         let monitor = FakeWindowMonitor()
         let overlay = FakeOverlay()
+        let logger = RecordingLogger()
         let controller = ApplicationController(
             paths: try RuntimePaths(validatingRoot: temporaryRoot()),
             components: makeComponents(
                 monitor: monitor,
                 overlay: overlay,
-                capture: CaptureErrorPipeline(error: .protected(.protectedWindow))
+                capture: CaptureErrorPipeline(error: .protected(.protectedWindow)),
+                logger: logger
             )
         )
         try await controller.start()
         await waitForStartupHealthCheck(controller)
-        for _ in 0..<20 { await Task.yield() }
         controller.session?.start()
 
         monitor.emit(nil)
@@ -1106,7 +1114,7 @@ struct ApplicationControllerTests {
             frame: CGRect(x: 0, y: 0, width: 800, height: 600),
             revision: 1
         ))
-        for _ in 0..<20 { await Task.yield() }
+        try await waitForCapture { logger.records.contains { $0.0 == "capture_protected" } }
 
         #expect(controller.viewModel.status == MenuBarStatus.listening)
         #expect(overlay.hideCount >= 2)
@@ -1123,7 +1131,6 @@ struct ApplicationControllerTests {
         )
         try await controller.start()
         await waitForStartupHealthCheck(controller)
-        for _ in 0..<20 { await Task.yield() }
         controller.session?.start()
 
         monitor.emit(ActiveWindowDescriptor(
@@ -1139,9 +1146,9 @@ struct ApplicationControllerTests {
             frame: CGRect(x: 0, y: 0, width: 800, height: 600),
             revision: 2
         ))
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(20))
         await capture.releaseFirstFailure()
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(20))
 
         #expect(controller.viewModel.status == .listening)
         await controller.stop()
@@ -1156,11 +1163,10 @@ struct ApplicationControllerTests {
         )
         try await controller.start()
         await waitForStartupHealthCheck(controller)
-        for _ in 0..<20 { await Task.yield() }
         controller.session?.start()
 
         eventBox.emit(.stateChanged(.backendError))
-        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(20))
 
         #expect(controller.viewModel.status == .listening)
         await controller.stop()
@@ -1180,7 +1186,6 @@ struct ApplicationControllerTests {
         )
         try await controller.start()
         await waitForStartupHealthCheck(controller)
-        for _ in 0..<20 { await Task.yield() }
         controller.session?.start()
 
         monitor.emit(ActiveWindowDescriptor(
@@ -1189,7 +1194,6 @@ struct ApplicationControllerTests {
             frame: CGRect(x: 0, y: 0, width: 800, height: 600),
             revision: 3
         ))
-        for _ in 0..<20 { await Task.yield() }
 
         try await waitForCapture { schedulerBox.value?.submitCount == 1 }
         #expect(schedulerBox.value?.submitCount == 1)
@@ -1211,10 +1215,15 @@ struct ApplicationControllerTests {
         controller.viewModel.backendReady = true
 
         controller.setAutomaticTranslation(true)
-        for _ in 0..<10 { await Task.yield() }
+        try await waitForCapture {
+            controller.automaticEnableTask == nil
+                && monitor.startCount == 1
+                && controller.viewModel.isAutomaticTranslationEnabled
+        }
 
         #expect(monitor.startCount == 1)
         #expect(controller.viewModel.isAutomaticTranslationEnabled)
+        await controller.stop()
     }
 
     @Test
@@ -1265,7 +1274,6 @@ struct ApplicationControllerTests {
         )
         try await controller.start()
         await waitForStartupHealthCheck(controller)
-        for _ in 0..<20 { await Task.yield() }
 
         await controller.stop()
 
@@ -1296,11 +1304,11 @@ struct ApplicationControllerTests {
             frame: CGRect(x: 0, y: 0, width: 800, height: 600),
             revision: 1
         ))
-        for _ in 0..<20 { await Task.yield() }
 
         try await waitForCapture { controller.viewModel.status == .error }
         #expect(controller.viewModel.status == .error)
         #expect(logger.records.allSatisfy { !$0.1.values.contains { $0.contains("secret") } })
+        await controller.stop()
     }
 
     @Test
@@ -1366,6 +1374,405 @@ struct ApplicationControllerTests {
         await controller.stop()
     }
 
+    @Test
+    func localURLChangeDirectTestConnectionUsesNewEndpointAndRejectsInvalidURL() async throws {
+        let factory = URLRecordingBackendFactory()
+        let store = RecordingConfigurationStore(configuration: AppConfiguration(
+            backend: .local,
+            localBaseURL: URL(string: "http://127.0.0.1:11434/v1")!,
+            localModel: "qwen3:8b"
+        ))
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: makeComponents(store: store, backendFactory: factory)
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+
+        // Edit localBaseURL without clicking Apply, then click Test Connection directly.
+        controller.viewModel.localBaseURL = "http://127.0.0.1:11435/v1"
+        await controller.viewModel.testConnection()
+
+        #expect(factory.checkedLocalURLs.last == "http://127.0.0.1:11435/v1")
+        #expect(controller.configuration.localBaseURL.absoluteString == "http://127.0.0.1:11435/v1")
+        #expect(controller.viewModel.backendReady)
+
+        // Invalid remote URL must fail immediately without testing the previous valid endpoint.
+        let checksBeforeInvalid = factory.checkedLocalURLs.count
+        controller.viewModel.localBaseURL = "https://remote.example.com/v1"
+        await controller.viewModel.testConnection()
+
+        #expect(factory.checkedLocalURLs.count == checksBeforeInvalid)
+        #expect(controller.configuration.localBaseURL.absoluteString == "http://127.0.0.1:11435/v1")
+        #expect(!controller.viewModel.backendReady)
+        #expect(controller.viewModel.connectionTest == .failed("请使用本机回环服务地址"))
+        await controller.stop()
+    }
+
+    @Test
+    func switchingValidatedLocalModelPreservesReadinessAndAutomaticTranslation() async throws {
+        let models = ["qwen3:8b", "llama3.2:latest"]
+        let store = RecordingConfigurationStore(configuration: AppConfiguration(
+            autoTranslateEnabled: true,
+            backend: .local,
+            localModel: "qwen3:8b",
+            translatedBundleIDs: ["qa.editor"]
+        ))
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: makeComponents(
+                store: store,
+                backendFactory: StubBackendFactory(health: BackendHealth(
+                    status: .healthy,
+                    message: "本地后端已就绪",
+                    availableModels: models
+                ))
+            )
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+        #expect(controller.viewModel.backendReady)
+        #expect(controller.viewModel.isAutomaticTranslationEnabled)
+        #expect(controller.session?.isRunning == true)
+        #expect(controller.session?.isBridgeActive == true)
+
+        let revisionBefore = controller.bridgeCacheRevision
+        controller.viewModel.localModel = "llama3.2:latest"
+        controller.viewModel.commitLocalConfiguration()
+
+        #expect(controller.viewModel.backendReady)
+        #expect(controller.viewModel.isAutomaticTranslationEnabled)
+        #expect(controller.configuration.autoTranslateEnabled)
+        #expect(controller.configuration.localModel == "llama3.2:latest")
+        #expect(controller.session?.configuredModel == "llama3.2:latest")
+        #expect(controller.session?.isRunning == true)
+        #expect(controller.session?.isBridgeActive == true)
+        #expect(controller.bridgeCacheRevision == revisionBefore + 1)
+        #expect(controller.viewModel.actionFeedbackMessage == "已切换本地模型")
+
+        // Switching to a model outside the validated catalog resets readiness and disables auto-translate.
+        controller.viewModel.localModel = "unverified:7b"
+        controller.viewModel.commitLocalConfiguration()
+        #expect(!controller.viewModel.backendReady)
+        #expect(!controller.viewModel.isAutomaticTranslationEnabled)
+        await controller.stop()
+    }
+
+    @Test
+    func staleAsyncTestConnectionDoesNotOverwriteSwitchedBackend() async throws {
+        let gate = ManualCallHealthGate()
+        let factory = SecondCallGatedBackendFactory(gate: gate)
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: makeComponents(
+                store: RecordingConfigurationStore(configuration: AppConfiguration(backend: .deepSeekCloud)),
+                backendFactory: factory
+            )
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+
+        let testTask = Task { await controller.viewModel.testConnection() }
+        await gate.waitUntilStarted()
+        controller.viewModel.selectBackend(.local)
+        await gate.release(BackendHealth(
+            status: .healthy,
+            message: "DeepSeek 后端已就绪",
+            availableModels: ["deepseek-flash"]
+        ))
+        await testTask.value
+
+        #expect(controller.viewModel.selectedBackend == .local)
+        #expect(!controller.viewModel.backendReady)
+        #expect(controller.viewModel.availableModels.isEmpty)
+        await controller.stop()
+    }
+
+    @Test
+    func hotkeyRecordingRequiresTranslationTabAndVisibleSettingsPanel() async throws {
+        let statusItem = InteractiveStatusItem()
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: ApplicationControllerComponents(
+                configurationStore: RecordingConfigurationStore(),
+                credentialStore: RecordingCredentialStore(value: nil),
+                permissionController: FakePermissionController(snapshot: .allGranted),
+                backendFactory: StubBackendFactory(health: BackendHealth(status: .healthy, message: "ok")),
+                monitorFactory: { _ in FakeWindowMonitor() },
+                capturePipelineFactory: { _ in FakeCapturePipeline() },
+                statusItemFactory: { _ in statusItem },
+                overlayFactory: { FakeOverlay() },
+                coordinatorFactory: { _, _ in FakeCoordinator() },
+                schedulerFactory: { _, output, state in FakeScheduler(output: output, state: state) },
+                logger: RecordingLogger()
+            )
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+
+        let originalHotkey = controller.configuration.screenshotTranslateHotkey
+        let pasteEvent = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "v",
+            charactersIgnoringModifiers: "v",
+            isARepeat: false,
+            keyCode: 9
+        ))
+
+        // Hidden panel must not swallow ⌘V or record it.
+        statusItem.isDropdownVisible = false
+        controller.beginScreenshotHotkeyRecording()
+        #expect(!controller.handleScreenshotHotkeyRecording(pasteEvent))
+        #expect(!controller.viewModel.isRecordingScreenshotHotkey)
+        #expect(controller.configuration.screenshotTranslateHotkey == originalHotkey)
+
+        // Switching to another tab cancels recording and does not consume keystrokes.
+        statusItem.isDropdownVisible = true
+        controller.viewModel.selectedTab = .translation
+        controller.beginScreenshotHotkeyRecording()
+        controller.viewModel.selectedTab = .backend
+        #expect(!controller.viewModel.isRecordingScreenshotHotkey)
+        #expect(!controller.handleScreenshotHotkeyRecording(pasteEvent))
+        #expect(controller.configuration.screenshotTranslateHotkey == originalHotkey)
+
+        // Visible panel on translation tab records a valid shortcut.
+        controller.viewModel.selectedTab = .translation
+        controller.beginScreenshotHotkeyRecording()
+        let validEvent = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: 0
+        ))
+        #expect(controller.handleScreenshotHotkeyRecording(validEvent))
+        #expect(!controller.viewModel.isRecordingScreenshotHotkey)
+        #expect(controller.configuration.screenshotTranslateHotkey.keyCode == 0)
+
+        // Confirmation dialogs bridge to status item modal protection.
+        controller.viewModel.keyConfigured = true
+        controller.viewModel.requestDeleteKey()
+        controller.viewModel.cancelDeleteKey()
+        #expect(statusItem.beginModalPickerCount == 1)
+        #expect(statusItem.endModalPickerCount == 1)
+        await controller.stop()
+    }
+
+    @Test
+    func addCurrentAppTranslationFallsBackToLastExternalAppAndShowsFeedback() async throws {
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: makeComponents()
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+
+        controller.addCurrentAppCandidate(nil)
+        #expect(controller.viewModel.actionFeedbackMessage?.contains("未检测到可添加的前台应用") == true)
+
+        // Own process / own bundle ID must never overwrite lastExternalActiveBundleID.
+        controller.recordExternalActiveApplication(
+            bundleID: "com.maodashu.global-translator",
+            displayName: "Global Translator",
+            pid: getpid() + 10
+        )
+        #expect(controller.lastExternalActiveBundleID != "com.maodashu.global-translator")
+
+        controller.recordExternalActiveApplication(
+            bundleID: "com.example.notes",
+            displayName: "Notes",
+            pid: getpid() + 20
+        )
+        #expect(controller.lastExternalActiveBundleID == "com.example.notes")
+
+        let notes = TranslatedApplication(bundleIdentifier: "com.example.notes", displayName: "Notes")
+        controller.addCurrentAppCandidate(notes)
+        #expect(controller.configuration.translatedBundleIDs.contains("com.example.notes"))
+        #expect(controller.viewModel.actionFeedbackMessage == "已添加「Notes」")
+
+        controller.addCurrentAppCandidate(notes)
+        #expect(controller.viewModel.actionFeedbackMessage == "「Notes」已在翻译列表中")
+        await controller.stop()
+    }
+
+    @Test
+    func openLogsFallsBackToDirectoryAndReportsFailureFeedback() async throws {
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: makeComponents()
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+
+        var revealed: [[URL]] = []
+        var openedDirs: [URL] = []
+        var allowDirectoryOpen = true
+        controller.revealLogFilesInFinder = { revealed.append($0) }
+        controller.openLogDirectoryInFinder = { url in
+            openedDirs.append(url)
+            return allowDirectoryOpen
+        }
+
+        // Remove log file to exercise directory fallback.
+        try? FileManager.default.removeItem(at: controller.paths.logURL)
+        controller.openLogs()
+        #expect(revealed.isEmpty)
+        #expect(openedDirs == [controller.paths.logsDirectory])
+
+        allowDirectoryOpen = false
+        controller.openLogs()
+        #expect(controller.viewModel.actionFeedbackMessage == "无法打开日志目录，请检查文件权限")
+
+        // When log file exists, reveals it directly.
+        try Data("line".utf8).write(to: controller.paths.logURL)
+        controller.openLogs()
+        #expect(revealed == [[controller.paths.logURL]])
+        await controller.stop()
+    }
+
+    @Test
+    func quitIsIdempotentAcrossRepeatedCallsAndDelegateTerminate() async throws {
+        var quitCalls = 0
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: makeComponents(),
+            onQuit: { quitCalls += 1 }
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+
+        controller.quit()
+        controller.quit()
+        try await waitForCapture { quitCalls == 1 && !controller.started }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(quitCalls == 1)
+        #expect(controller.isQuitting)
+
+        var delegateQuits = 0
+        let delegate = DesktopApplicationDelegate(controller: controller, onQuit: { delegateQuits += 1 })
+        #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateCancel)
+        #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateCancel)
+        #expect(delegateQuits == 1)
+    }
+
+    @Test
+    func realTimeProtectionObserverHidesOverlayImmediatelyAndClearsOnStop() async throws {
+        let permission = ObservablePermissionController(snapshot: .allGranted)
+        let overlay = FakeOverlay()
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: ApplicationControllerComponents(
+                configurationStore: RecordingConfigurationStore(),
+                credentialStore: RecordingCredentialStore(value: nil),
+                permissionController: permission,
+                backendFactory: StubBackendFactory(health: BackendHealth(status: .healthy, message: "ok")),
+                monitorFactory: { _ in FakeWindowMonitor() },
+                capturePipelineFactory: { _ in FakeCapturePipeline() },
+                statusItemFactory: { _ in FakeStatusItem() },
+                overlayFactory: { overlay },
+                coordinatorFactory: { _, _ in FakeCoordinator() },
+                schedulerFactory: { _, output, state in FakeScheduler(output: output, state: state) },
+                logger: RecordingLogger()
+            )
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+        #expect(permission.hasObserver)
+
+        let hidesBeforeLock = overlay.hideCount
+        permission.triggerProtection(PermissionSnapshot(
+            accessibilityTrusted: true,
+            screenCaptureAuthorized: true,
+            secureInputEnabled: false,
+            sessionLocked: true
+        ))
+        try await waitForCapture { overlay.hideCount > hidesBeforeLock }
+        #expect(overlay.hideCount > hidesBeforeLock)
+
+        let hidesBeforeSecureField = overlay.hideCount
+        permission.setSecureTextFieldFocused(true, snapshot: .allGranted)
+        controller.refreshPermissions()
+        #expect(overlay.hideCount > hidesBeforeSecureField)
+
+        await controller.stop()
+        #expect(!permission.hasObserver)
+    }
+
+    @Test
+    func configurationWriteErrorLogsAndShowsActionFeedback() async throws {
+        let logger = RecordingLogger()
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: ApplicationControllerComponents(
+                configurationStore: FailingSaveConfigurationStore(),
+                credentialStore: RecordingCredentialStore(value: nil),
+                permissionController: FakePermissionController(snapshot: .allGranted),
+                backendFactory: StubBackendFactory(health: BackendHealth(status: .healthy, message: "ok")),
+                monitorFactory: { _ in FakeWindowMonitor() },
+                capturePipelineFactory: { _ in FakeCapturePipeline() },
+                statusItemFactory: { _ in FakeStatusItem() },
+                overlayFactory: { FakeOverlay() },
+                coordinatorFactory: { _, _ in FakeCoordinator() },
+                schedulerFactory: { _, output, state in FakeScheduler(output: output, state: state) },
+                logger: logger
+            )
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+
+        controller.setVideoTranslate(true)
+        try await waitForCapture { logger.records.contains { $0.0 == "config_save_failed" } }
+        #expect(logger.records.contains { $0.0 == "config_save_failed" })
+        #expect(controller.viewModel.actionFeedbackMessage == "配置保存失败，请检查磁盘空间或文件权限")
+        await controller.stop()
+    }
+
+    @Test
+    func bridgeCacheRevisionIncrementsOnBackendModeLocalAndCacheChanges() async throws {
+        let controller = ApplicationController(
+            paths: try RuntimePaths(validatingRoot: temporaryRoot()),
+            components: makeComponents(
+                store: RecordingConfigurationStore(configuration: AppConfiguration(backend: .deepSeekCloud))
+            )
+        )
+        controller.extensionBridgePort = 0
+        try await controller.start()
+        await waitForStartupHealthCheck(controller)
+        let initial = controller.bridgeCacheRevision
+
+        controller.setPromptOptimizeMode(.taskInstruction)
+        #expect(controller.bridgeCacheRevision == initial + 1)
+
+        controller.selectBackend(.local)
+        #expect(controller.bridgeCacheRevision == initial + 2)
+
+        controller.setLocalConfiguration(baseURL: "http://127.0.0.1:11435/v1", model: "qwen3:8b")
+        #expect(controller.bridgeCacheRevision == initial + 3)
+
+        try await controller.clearCache()
+        #expect(controller.bridgeCacheRevision == initial + 4)
+        await controller.stop()
+    }
+
     func makeComponents(
         store: RecordingConfigurationStore = RecordingConfigurationStore(),
         credentials: RecordingCredentialStore = RecordingCredentialStore(value: nil),
@@ -1417,28 +1824,40 @@ struct ApplicationControllerTests {
     }
 
     func waitForCapture(_ condition: () -> Bool) async throws {
-        for _ in 0..<200 where !condition() {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < deadline {
+            await Task.yield()
+            if condition() { return }
             try await Task.sleep(for: .milliseconds(5))
         }
     }
 
     func waitForCapture(_ condition: () async -> Bool) async throws {
-        try await waitForCapture(timeout: 1, condition)
+        try await waitForCapture(timeout: 5, condition)
     }
 
     func waitForCapture(timeout: TimeInterval, _ condition: () async -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !(await condition()) && Date() < deadline {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while !(await condition()), ContinuousClock.now < deadline {
+            await Task.yield()
+            if await condition() { return }
             try await Task.sleep(for: .milliseconds(5))
         }
     }
 
-    func waitForStartupHealthCheck(_ controller: ApplicationController) async {
-        for _ in 0..<1_000 {
-            if controller.backendRefreshTask == nil { return }
+    func waitForStartupHealthCheck(
+        _ controller: ApplicationController,
+        timeout: TimeInterval = 5
+    ) async {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while controller.backendRefreshTask != nil, ContinuousClock.now < deadline, !Task.isCancelled {
             await Task.yield()
+            if controller.backendRefreshTask == nil { return }
+            try? await Task.sleep(for: .milliseconds(5))
         }
-        Issue.record("startup backend health check did not settle")
+        if controller.backendRefreshTask != nil {
+            Issue.record("startup backend health check did not settle")
+        }
     }
 }
 
@@ -1487,5 +1906,176 @@ struct GlobalTranslatorApplicationTests {
         #expect(loop.prepareCount == 1)
         #expect(loop.runCount == 1)
         #expect(loop.stopCount == 1)
+    }
+}
+
+private final class URLRecordingBackendFactory: TranslationBackendFactory, @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [String] = []
+
+    var checkedLocalURLs: [String] {
+        lock.withLock { urls }
+    }
+
+    func makeBackend(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring
+    ) throws -> any TranslationBackend {
+        StubBackend(kind: kind)
+    }
+
+    func healthCheck(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring
+    ) async -> BackendHealth {
+        if kind == .local {
+            lock.withLock { urls.append(configuration.localBaseURL.absoluteString) }
+        }
+        return BackendHealth(status: .healthy, message: "本地后端已就绪", availableModels: ["qwen3:8b"])
+    }
+}
+
+private actor ManualCallHealthGate {
+    private var started = false
+    private var startedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var resultWaiters: [CheckedContinuation<BackendHealth, Never>] = []
+    private var pendingHealth: BackendHealth?
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { continuation in
+            startedWaiters.append(continuation)
+        }
+    }
+
+    func waitForResult() async -> BackendHealth {
+        started = true
+        let waiters = startedWaiters
+        startedWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        if let pendingHealth {
+            self.pendingHealth = nil
+            return pendingHealth
+        }
+        return await withCheckedContinuation { continuation in
+            resultWaiters.append(continuation)
+        }
+    }
+
+    func release(_ health: BackendHealth) {
+        if resultWaiters.isEmpty {
+            pendingHealth = health
+            return
+        }
+        let waiters = resultWaiters
+        resultWaiters.removeAll()
+        waiters.forEach { $0.resume(returning: health) }
+    }
+}
+
+private final class SecondCallGatedBackendFactory: TranslationBackendFactory, @unchecked Sendable {
+    private let lock = NSLock()
+    private var callCount = 0
+    private let gate: ManualCallHealthGate
+
+    init(gate: ManualCallHealthGate) {
+        self.gate = gate
+    }
+
+    func makeBackend(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring
+    ) throws -> any TranslationBackend {
+        StubBackend(kind: kind)
+    }
+
+    func healthCheck(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring
+    ) async -> BackendHealth {
+        let index = lock.withLock { () -> Int in
+            callCount += 1
+            return callCount
+        }
+        if index == 1 {
+            return BackendHealth(status: .unavailable, message: "startup")
+        }
+        return await gate.waitForResult()
+    }
+}
+
+@MainActor
+private final class InteractiveStatusItem: StatusItemControlling {
+    var isDropdownVisible = false
+    private(set) var beginModalPickerCount = 0
+    private(set) var endModalPickerCount = 0
+
+    func applyStatus(_ status: MenuBarStatus) {}
+    func showSettings() {}
+    func beginModalPicker() { beginModalPickerCount += 1 }
+    func endModalPicker(restoreFocus: Bool) { endModalPickerCount += 1 }
+    func stop() {}
+}
+
+private final class ObservablePermissionController: PermissionControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentSnapshot: PermissionSnapshot
+    private var secureFieldFocused = false
+    private var observer: (@Sendable (PermissionSnapshot) -> Void)?
+
+    init(snapshot: PermissionSnapshot) {
+        self.currentSnapshot = snapshot
+    }
+
+    var snapshot: PermissionSnapshot {
+        lock.withLock { currentSnapshot }
+    }
+
+    var privacyURLs: [URL] { [] }
+
+    var isFocusedElementSecureTextField: Bool {
+        lock.withLock { secureFieldFocused }
+    }
+
+    var hasObserver: Bool {
+        lock.withLock { observer != nil }
+    }
+
+    func requestAccessibilityPermission() -> Bool { true }
+    func requestScreenCapturePermission() -> Bool { true }
+
+    func setProtectionStateObserver(_ observer: (@Sendable (PermissionSnapshot) -> Void)?) {
+        lock.withLock { self.observer = observer }
+    }
+
+    func triggerProtection(_ snapshot: PermissionSnapshot) {
+        let callback = lock.withLock { () -> (@Sendable (PermissionSnapshot) -> Void)? in
+            currentSnapshot = snapshot
+            return observer
+        }
+        callback?(snapshot)
+    }
+
+    func setSecureTextFieldFocused(_ focused: Bool, snapshot: PermissionSnapshot) {
+        lock.withLock {
+            secureFieldFocused = focused
+            currentSnapshot = snapshot
+        }
+    }
+}
+
+private actor FailingSaveConfigurationStore: ConfigurationStoring {
+    struct DiskFullError: Error {}
+
+    func load() async throws -> AppConfiguration {
+        AppConfiguration()
+    }
+
+    func save(_ configuration: AppConfiguration) async throws {
+        throw DiskFullError()
     }
 }

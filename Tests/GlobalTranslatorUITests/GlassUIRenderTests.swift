@@ -43,6 +43,7 @@ private final class RenderActions: SettingsActions {
 }
 
 @MainActor
+@Suite(.serialized)
 struct GlassUIRenderTests {
     @Test
     func settingsUsesCompactLayoutTokens() {
@@ -64,7 +65,6 @@ struct GlassUIRenderTests {
         let image = try Self.renderHostingView(view)
         #expect(image.size.width > 0)
         #expect(image.size.height > 0)
-        try Self.writeIfRequested(image, named: "gt-glass-settings.png")
     }
 
     @Test
@@ -78,7 +78,6 @@ struct GlassUIRenderTests {
         let image = try Self.renderHostingView(view, appearance: .darkAqua)
         #expect(image.size.width > 0)
         #expect(image.size.height > 0)
-        try Self.writeIfRequested(image, named: "gt-glass-settings-dark.png")
     }
 
     @Test
@@ -118,7 +117,6 @@ struct GlassUIRenderTests {
         let image = try Self.renderHostingView(view)
         #expect(image.size.width == GTPopoverMetrics.width)
         #expect(image.size.height > 0)
-        try Self.writeIfRequested(image, named: "gt-deepseek-stats.png")
     }
 
     @Test
@@ -137,7 +135,6 @@ struct GlassUIRenderTests {
         let image = try Self.renderHostingView(view)
         #expect(image.size.width == 336)
         #expect(image.size.height == 64)
-        try Self.writeIfRequested(image, named: "gt-overlay-patch.png")
     }
 
     @Test
@@ -154,7 +151,6 @@ struct GlassUIRenderTests {
         let image = try Self.renderHostingView(view)
         #expect(image.size.width == GTPopoverMetrics.width)
         #expect(image.size.height > 0)
-        try Self.writeIfRequested(image, named: "gt-cloud-backend-inline-stats.png")
     }
 
     @Test
@@ -175,7 +171,6 @@ struct GlassUIRenderTests {
         let image = try Self.renderHostingView(view)
         #expect(image.size.width > 0)
         #expect(image.size.height > 0)
-        try Self.writeIfRequested(image, named: "gt-glass-settings-backdrop.png")
     }
 
     @Test
@@ -359,7 +354,6 @@ struct GlassUIRenderTests {
         let image = try Self.renderHostingView(view)
         #expect(image.size.width > 0)
         #expect(image.size.height > 0)
-        try Self.writeIfRequested(image, named: "gt-glass-selection-backdrop.png")
     }
 
     @Test
@@ -378,7 +372,6 @@ struct GlassUIRenderTests {
         let image = try #require(renderer.nsImage)
         #expect(image.size.width > 0)
         #expect(image.size.height > 0)
-        try Self.writeIfRequested(image, named: "gt-glass-card.png")
     }
 
     @Test
@@ -407,7 +400,6 @@ struct GlassUIRenderTests {
         controller.show(content)
         #expect(controller.panelFrame?.size == expected)
         #expect(content.savedImageHint == "已保存到 /tmp/gt-shots/shot.png")
-        try Self.writeIfRequested(image, named: "gt-glass-selection.png")
     }
 
     /// 07：保存路径提示曾按 `textBlockSpacing` 少算 8pt，并且只允许 2 行，
@@ -557,8 +549,8 @@ struct GlassUIRenderTests {
             ("gt-tab-advanced", advVM)
         ]
 
-        for (prefix, vm) in tabCases {
-            for (suffix, scheme, appearance) in [
+        for (_, vm) in tabCases {
+            for (_, scheme, appearance) in [
                 ("light", ColorScheme.light, NSAppearance.Name.aqua),
                 ("dark", ColorScheme.dark, NSAppearance.Name.darkAqua)
             ] {
@@ -568,7 +560,6 @@ struct GlassUIRenderTests {
                     .colorScheme(scheme)
                 let image = try Self.renderHostingView(canvas, appearance: appearance)
                 #expect(image.size.width > 0 && image.size.height > 0)
-                try Self.writeVerifyIfRequested(image, named: "\(prefix)-\(suffix).png")
             }
         }
 
@@ -589,7 +580,7 @@ struct GlassUIRenderTests {
             ),
             chrome: SelectionPopoverChrome()
         )
-        for (suffix, scheme, appearance) in [
+        for (_, scheme, appearance) in [
             ("light", ColorScheme.light, NSAppearance.Name.aqua),
             ("dark", ColorScheme.dark, NSAppearance.Name.darkAqua)
         ] {
@@ -598,14 +589,12 @@ struct GlassUIRenderTests {
                 appearance: appearance
             )
             #expect(img.size.width > 0 && img.size.height > 0)
-            try Self.writeVerifyIfRequested(img, named: "gt-selection-\(suffix).png")
         }
         let failImg = try Self.renderHostingView(
             Self.wallpaperPreviewCanvas(scheme: .light) { selFailed }.colorScheme(.light),
             appearance: .aqua
         )
         #expect(failImg.size.width > 0 && failImg.size.height > 0)
-        try Self.writeVerifyIfRequested(failImg, named: "gt-selection-failed-light.png")
     }
 
     @Test
@@ -640,7 +629,6 @@ struct GlassUIRenderTests {
         let compactView = ScreenshotAnnotationToolbarView(
             state: compactState,
             onSelectTool: { _ in },
-            onSelectColor: { _ in },
             onUndo: {},
             onClear: {},
             onCancel: {},
@@ -652,18 +640,18 @@ struct GlassUIRenderTests {
         let compactLight = try Self.renderHostingView(compactView, appearance: .aqua)
         #expect(compactLight.size.width > 200)
         #expect(compactLight.size.height >= 36)
-        try Self.writeDumpIfRequested(compactLight, named: "toolbar-compact-light.png")
 
         let expandedState = ScreenshotAnnotationToolbarState()
         expandedState.activeTool = .rectangle
         expandedState.activeColor = .blue
         expandedState.canUndo = true
+        expandedState.canRedo = true
         expandedState.annotationCount = 2
         let expandedView = ScreenshotAnnotationToolbarView(
             state: expandedState,
             onSelectTool: { _ in },
-            onSelectColor: { _ in },
             onUndo: {},
+            onRedo: {},
             onClear: {},
             onCancel: {},
             onSave: {},
@@ -677,15 +665,25 @@ struct GlassUIRenderTests {
             },
             appearance: .darkAqua
         )
-        #expect(expandedDark.size.width > compactLight.size.width)
-        try Self.writeDumpIfRequested(expandedDark, named: "toolbar-expanded-dark.png")
+        #expect(abs(expandedDark.size.width - compactLight.size.width) < 120)
+        let paletteView = ScreenshotAnnotationColorPaletteView(
+            state: expandedState,
+            onSelectColor: { _ in }
+        )
+        let paletteDark = try Self.renderHostingView(
+            Self.wallpaperPreviewCanvas(scheme: .dark) {
+                paletteView.colorScheme(.dark)
+            },
+            appearance: .darkAqua
+        )
+        #expect(paletteDark.size.width > 80)
 
         let reducedLightView = ScreenshotAnnotationToolbarView(
             state: expandedState,
             overrideReduceTransparency: true,
             onSelectTool: { _ in },
-            onSelectColor: { _ in },
             onUndo: {},
+            onRedo: {},
             onClear: {},
             onCancel: {},
             onSave: {},
@@ -694,7 +692,6 @@ struct GlassUIRenderTests {
             onTranslate: {}
         )
         let reducedLight = try Self.renderHostingView(reducedLightView, appearance: .aqua)
-        try Self.writeDumpIfRequested(reducedLight, named: "toolbar-reduced-light.png")
         let avgLuminance = try Self.averageLuminance(of: reducedLight)
         // Must render as a bright light-mode panel surface, never a black-on-black box.
         #expect(avgLuminance > 0.55)
@@ -715,7 +712,7 @@ struct GlassUIRenderTests {
         #expect(actionFrames["translate"]?.count == 1)
         #expect(actionFrames["copy"]?.count == 1)
         #expect(actionFrames["copyOriginal"] == nil)
-        #expect(actionFrames["optimize"] == nil)
+        #expect(actionFrames["optimize"]?.count == 1)
         let extractedImg = try Self.renderHostingView(extractedPopover, appearance: .aqua)
         #expect(extractedImg.size.width > 0 && extractedImg.size.height > 0)
     }
@@ -876,30 +873,50 @@ struct GlassUIRenderTests {
         return image
     }
 
-    private static func writeIfRequested(_ image: NSImage, named name: String) throws {
-        guard ProcessInfo.processInfo.environment["GT_RENDER_UI"] == "1" else { return }
-        let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
-        let data = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
-        try data.write(to: URL(fileURLWithPath: "/tmp/\(name)"))
-    }
-
-    private static func writeVerifyIfRequested(_ image: NSImage, named name: String) throws {
-        guard ProcessInfo.processInfo.environment["GT_RENDER_UI"] == "1" else { return }
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["GT_RENDER_UI"] == "1"))
+    func exportVisualVerificationArtifacts() throws {
         let dir = URL(fileURLWithPath: "/tmp/gt-verify", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
-        let data = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
-        try data.write(to: dir.appendingPathComponent(name))
+        let view = SettingsPopoverView(
+            viewModel: SettingsViewModel(actions: RenderActions()),
+            maxHeight: 640
+        )
+        .modifier(GTSettingsPanelChrome(cornerRadius: GTRadius.card))
+        let light = try Self.renderHostingView(view, appearance: .aqua)
+        let dark = try Self.renderHostingView(view.colorScheme(.dark), appearance: .darkAqua)
+        try Self.writePNG(light, to: dir.appendingPathComponent("gt-glass-settings-light.png"))
+        try Self.writePNG(dark, to: dir.appendingPathComponent("gt-glass-settings-dark.png"))
     }
 
-    private static func writeDumpIfRequested(_ image: NSImage, named name: String) throws {
-        guard let dirPath = ProcessInfo.processInfo.environment["GT_RENDER_DUMP_DIR"],
-              !dirPath.isEmpty else { return }
+    @Test(.enabled(if: !(ProcessInfo.processInfo.environment["GT_RENDER_DUMP_DIR"] ?? "").isEmpty))
+    func exportToolbarDumpArtifacts() throws {
+        let dirPath = try #require(ProcessInfo.processInfo.environment["GT_RENDER_DUMP_DIR"])
         let dir = URL(fileURLWithPath: dirPath, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let state = ScreenshotAnnotationToolbarState()
+        state.canUndo = true
+        state.canRedo = true
+        state.annotationCount = 1
+        let view = ScreenshotAnnotationToolbarView(
+            state: state,
+            onSelectTool: { _ in },
+            onUndo: {},
+            onRedo: {},
+            onClear: {},
+            onCancel: {},
+            onSave: {},
+            onCopy: {},
+            onExtractText: {},
+            onTranslate: {}
+        )
+        let image = try Self.renderHostingView(view, appearance: .aqua)
+        try Self.writePNG(image, to: dir.appendingPathComponent("toolbar-compact-light.png"))
+    }
+
+    private static func writePNG(_ image: NSImage, to url: URL) throws {
         let cgImage = try #require(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
         let data = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
-        try data.write(to: dir.appendingPathComponent(name))
+        try data.write(to: url)
     }
 
     private static func averageLuminance(of image: NSImage) throws -> Double {

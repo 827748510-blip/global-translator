@@ -413,18 +413,24 @@ public final class SelectionTranslatePanelController: SelectionPopoverControllin
             panel.onEscape = { [weak self] in self?.notifyUserDismiss() }
             panel.onCopyShortcut = { [weak self] in self?.copyCurrentTranslation() }
             panel.onSelectOptimizeModeIndex = { [weak self] index in
-                guard let self, self.currentContent?.showsOptimizeAction == true else { return }
-                let modes = PromptOptimizeMode.allCases
-                guard index >= 0, index < modes.count else { return }
-                let mode = modes[index]
-                self.optimizeMode = mode
-                self.onOptimizeModeChange?(mode)
+                self?.handleOptimizeModeShortcut(index: index)
             }
             panel.contentView = host
             self.panel = panel
             panel.startDismissalMonitors()
             panel.orderFrontRegardless()
         }
+    }
+
+    func handleOptimizeModeShortcut(index: Int) {
+        guard let content = currentContent,
+              content.showsOptimizeAction,
+              content.status != .optimizing else { return }
+        let modes = PromptOptimizeMode.allCases
+        guard index >= 0, index < modes.count else { return }
+        let mode = modes[index]
+        optimizeMode = mode
+        onOptimizeModeChange?(mode)
     }
 
     public func dismiss() {

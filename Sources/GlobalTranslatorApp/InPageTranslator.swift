@@ -28,6 +28,30 @@ public struct InPageReplacement: Equatable, Sendable {
     }
 }
 
+/// Fixed error codes for CDP failures. Never carries raw webpage JS exception
+/// text so sensitive page content cannot leak into application logs.
+public enum CDPErrorCode: String, Equatable, Sendable {
+    case scriptException = "cdp_script_exception"
+    case extractFailed = "cdp_extract_failed"
+    case untrustedWebSocketURL = "cdp_untrusted_ws_url"
+    case missingRootFrame = "cdp_missing_root_frame"
+    case missingContextID = "cdp_missing_context_id"
+    case rpcFailed = "cdp_rpc_failed"
+    case timeout = "cdp_timeout"
+    case connectionClosed = "cdp_connection_closed"
+}
+
+public enum CDPError: Error, Equatable, Sendable {
+    case failed(CDPErrorCode)
+
+    public var errorCode: CDPErrorCode {
+        switch self {
+        case .failed(let code):
+            return code
+        }
+    }
+}
+
 /// In-place translation surface: replaces page text (including buttons)
 /// directly in the DOM instead of drawing overlay bubbles.
 public protocol InPageTranslating: AnyObject, Sendable {
@@ -42,10 +66,191 @@ public protocol InPageTranslating: AnyObject, Sendable {
     func apply(_ replacements: [InPageReplacement]) async throws
 }
 
+protocol CDPWebSocketTransport: Sendable {
+    func sendText(_ text: String) async throws
+    func receiveMessage() async throws -> Data
+    func close()
+}
+
+private final class URLSessionWebSocketAdapter: CDPWebSocketTransport, @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+
+    init(task: URLSessionWebSocketTask) {
+        self.task = task
+    }
+
+    func sendText(_ text: String) async throws {
+        try await task.send(.string(text))
+    }
+
+    func receiveMessage() async throws -> Data {
+        while true {
+            let message = try await task.receive()
+            switch message {
+            case .string(let text):
+                return Data(text.utf8)
+            case .data(let bytes):
+                return bytes
+            @unknown default:
+                continue
+            }
+        }
+    }
+
+    func close() {
+        task.cancel(with: .normalClosure, reason: nil)
+    }
+}
+
+/// Single-reader multiplexed CDP RPC client. Routes incoming responses by
+/// JSON-RPC `id` so concurrent callers on the same WebSocket never steal or
+/// discard each other's responses.
+actor CDPWebSocketClient {
+    private let transport: any CDPWebSocketTransport
+    private var nextRPCID = 1
+    private var pending: [Int: CheckedContinuation<Data, Error>] = [:]
+    private var readerTask: Task<Void, Never>?
+    private var closed = false
+
+    init(transport: any CDPWebSocketTransport) {
+        self.transport = transport
+    }
+
+    func sendRawRPC(
+        method: String,
+        paramsData: Data,
+        timeoutSeconds: Double = 15
+    ) async throws -> Data {
+        try Task.checkCancellation()
+        guard !closed else { throw CDPError.failed(.connectionClosed) }
+        ensureReaderStarted()
+        let requestID = allocateID()
+        let paramsObject = try JSONSerialization.jsonObject(with: paramsData)
+        let body: [String: Any] = ["id": requestID, "method": method, "params": paramsObject]
+        let encoded = try JSONSerialization.data(withJSONObject: body)
+        let text = String(decoding: encoded, as: UTF8.self)
+        let timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(max(timeoutSeconds, 0.05)))
+            } catch {
+                return
+            }
+            await self?.failPending(id: requestID, with: CDPError.failed(.timeout))
+        }
+        defer { timeoutTask.cancel() }
+
+        let responseData: Data = try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                registerAndSend(id: requestID, payload: text, continuation: continuation)
+            }
+        }, onCancel: {
+            Task { await self.failPending(id: requestID, with: CancellationError()) }
+        })
+
+        guard let object = try JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+            throw CDPError.failed(.rpcFailed)
+        }
+        if object["error"] != nil {
+            throw CDPError.failed(.rpcFailed)
+        }
+        let resultObject = object["result"] as? [String: Any] ?? [:]
+        return try JSONSerialization.data(withJSONObject: resultObject)
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        readerTask?.cancel()
+        readerTask = nil
+        let remaining = pending
+        pending.removeAll()
+        for continuation in remaining.values {
+            continuation.resume(throwing: CDPError.failed(.connectionClosed))
+        }
+        transport.close()
+    }
+
+    private func allocateID() -> Int {
+        let id = nextRPCID
+        nextRPCID &+= 1
+        if nextRPCID <= 0 { nextRPCID = 1 }
+        return id
+    }
+
+    private func ensureReaderStarted() {
+        guard readerTask == nil else { return }
+        let transport = self.transport
+        readerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let payload = try await transport.receiveMessage()
+                    guard let self else { return }
+                    await self.handleIncoming(payload)
+                } catch {
+                    guard let self else { return }
+                    await self.handleTransportFailure(error)
+                    return
+                }
+            }
+        }
+    }
+
+    private func registerAndSend(
+        id: Int,
+        payload: String,
+        continuation: CheckedContinuation<Data, Error>
+    ) {
+        if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if closed {
+            continuation.resume(throwing: CDPError.failed(.connectionClosed))
+            return
+        }
+        pending[id] = continuation
+        let transport = self.transport
+        Task { [weak self] in
+            do {
+                try await transport.sendText(payload)
+            } catch {
+                await self?.failPending(id: id, with: error)
+            }
+        }
+    }
+
+    private func handleIncoming(_ payload: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              let identifier = object["id"] as? Int,
+              let continuation = pending.removeValue(forKey: identifier) else {
+            return
+        }
+        continuation.resume(returning: payload)
+    }
+
+    private func failPending(id: Int, with error: Error) {
+        guard let continuation = pending.removeValue(forKey: id) else { return }
+        continuation.resume(throwing: error)
+    }
+
+    private func handleTransportFailure(_ error: Error) {
+        closed = true
+        readerTask = nil
+        let remaining = pending
+        pending.removeAll()
+        for continuation in remaining.values {
+            continuation.resume(throwing: error)
+        }
+        transport.close()
+    }
+}
+
 /// Chromium DevTools Protocol client. Requires the browser to run with
 /// `--remote-debugging-port=<port>`; unavailable endpoints simply fall back
 /// to the overlay-bubble pipeline.
 public actor CDPInPageTranslator: InPageTranslating {
+    private static let maximumNodeIdentifiers = 2_000
+
     private let port: UInt16
     private let browserBundleIdentifiers: Set<String>
     private let urlSession: URLSession
@@ -54,26 +259,27 @@ public actor CDPInPageTranslator: InPageTranslating {
     private var browserPID: Int32?
     private var nodeIdentifiers: [String: UUID] = [:]
     private var cachedSession: IsolatedSession?
-    private var nextRPCID = 1
 
     private struct IsolatedSession {
         let targetID: String
         let webSocketURL: String
-        let webSocket: URLSessionWebSocketTask
+        let transport: any CDPWebSocketTransport
+        let client: CDPWebSocketClient
         let contextID: Int
     }
 
     deinit {
-        cachedSession?.webSocket.cancel(with: .normalClosure, reason: nil)
+        cachedSession?.transport.close()
+        urlSession.invalidateAndCancel()
     }
 
     public init(port: UInt16 = 9_222) {
         self.port = port
         self.browserBundleIdentifiers = ChromiumBrowserBundles.identifiers
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 5
-        configuration.timeoutIntervalForResource = 10
-        self.urlSession = URLSession(configuration: configuration)
+        self.urlSession = LoopbackURLSessionFactory.makeSession(
+            requestTimeout: 5,
+            resourceTimeout: 10
+        )
     }
 
     public func isApplicable(bundleIdentifier: String, windowPID: Int32) async -> Bool {
@@ -155,6 +361,9 @@ public actor CDPInPageTranslator: InPageTranslating {
         for page in targets {
             let focused = try await evaluateInIsolatedWorld(page: page, expression: Self.focusScript)
             guard Self.resultValue(focused) as? Bool == true else { continue }
+            if activePageIdentifier != page.identifier || extractionTargetURL != page.url {
+                nodeIdentifiers.removeAll(keepingCapacity: true)
+            }
             activePageIdentifier = page.identifier
             extractionTargetURL = page.url
             return try await extractTexts(from: page)
@@ -167,15 +376,13 @@ public actor CDPInPageTranslator: InPageTranslating {
 
     private func extractTexts(from page: PageTarget) async throws -> [InPageText] {
         let payload = try await evaluateInIsolatedWorld(page: page, expression: Self.extractScript)
-        if let exception = payload["exceptionDetails"] as? [String: Any] {
-            let detail = (exception["exception"] as? [String: Any])?["description"] as? String
-                ?? (exception["text"] as? String) ?? "script exception"
-            throw CDPError.requestFailed(detail)
+        if payload["exceptionDetails"] != nil {
+            throw CDPError.failed(.scriptException)
         }
         guard let value = Self.resultValue(payload) as? String,
               let decoded = try? JSONSerialization.jsonObject(with: Data(value.utf8)) else { return [] }
-        if let failure = decoded as? [String: Any], let message = failure["error"] as? String {
-            throw CDPError.requestFailed(message)
+        if let failure = decoded as? [String: Any], failure["error"] != nil {
+            throw CDPError.failed(.extractFailed)
         }
         guard let entries = decoded as? [[String: Any]] else { return [] }
         var seenNodeIDs: Set<String> = []
@@ -210,24 +417,31 @@ public actor CDPInPageTranslator: InPageTranslating {
             return text.isEmpty ? nil : (replacement.nodeID, text)
         }
         let map = Dictionary(pairs, uniquingKeysWith: { _, latest in latest })
-        let json = try JSONSerialization.data(withJSONObject: map)
-        let expression = "(() => { const m = \(String(decoding: json, as: UTF8.self));"
+        let expression = try Self.applyExpression(for: map)
+        let payload = try await evaluateInIsolatedWorld(page: page, expression: expression)
+        _ = Self.resultValue(payload)
+    }
+
+    static func applyExpression(for replacements: [String: String]) throws -> String {
+        let json = try JSONSerialization.data(withJSONObject: replacements)
+        return "(() => { const m = \(String(decoding: json, as: UTF8.self));"
             + " let applied = 0;"
             + " if (window.__gtTranslator) { for (const id in m) {"
             + " const node = window.__gtTranslator.nodes[id];"
             + " if (node && node.isConnected) { const original = node.nodeValue; const trimmed = original.trim();"
             + " if (trimmed && window.__gtTranslator.requested[id] === trimmed) {"
             + " window.__gtTranslator.entries[id] = { source: trimmed, translation: m[id] };"
-            + " node.nodeValue = original.replace(trimmed, m[id]); applied++; } } } }"
+            + " node.nodeValue = original.replace(trimmed, () => m[id]); applied++; } } } }"
             + " return String(applied); })()"
-        let payload = try await evaluateInIsolatedWorld(page: page, expression: expression)
-        _ = Self.resultValue(payload)
     }
 
     // MARK: - Plumbing
 
     private func nodeIdentifier(for nodeID: String) -> UUID {
         if let existing = nodeIdentifiers[nodeID] { return existing }
+        if nodeIdentifiers.count >= Self.maximumNodeIdentifiers {
+            nodeIdentifiers.removeAll(keepingCapacity: true)
+        }
         let fresh = UUID()
         nodeIdentifiers[nodeID] = fresh
         return fresh
@@ -255,36 +469,53 @@ public actor CDPInPageTranslator: InPageTranslating {
         }
     }
 
+    private func sendRPC(
+        on client: CDPWebSocketClient,
+        method: String,
+        params: [String: Any]
+    ) async throws -> [String: Any] {
+        let paramsData = try JSONSerialization.data(withJSONObject: params)
+        let resultData = try await client.sendRawRPC(method: method, paramsData: paramsData)
+        return (try JSONSerialization.jsonObject(with: resultData) as? [String: Any]) ?? [:]
+    }
+
     private func evaluateInIsolatedWorld(page: PageTarget, expression: String) async throws -> [String: Any] {
         if let cached = cachedSession,
            cached.targetID == page.identifier,
            cached.webSocketURL == page.webSocketURL {
             do {
-                return try await sendRPC(on: cached.webSocket, method: "Runtime.evaluate", params: [
+                return try await sendRPC(on: cached.client, method: "Runtime.evaluate", params: [
                     "expression": expression,
                     "contextId": cached.contextID,
                     "returnByValue": true
                 ])
             } catch {
-                cached.webSocket.cancel(with: .normalClosure, reason: nil)
-                cachedSession = nil
+                await cached.client.close()
+                if cachedSession?.client === cached.client {
+                    cachedSession = nil
+                }
             }
         } else if let stale = cachedSession {
-            stale.webSocket.cancel(with: .normalClosure, reason: nil)
-            cachedSession = nil
+            await stale.client.close()
+            if cachedSession?.client === stale.client {
+                cachedSession = nil
+            }
         }
 
         let session = try await openIsolatedSession(for: page)
+        if let previous = cachedSession {
+            await previous.client.close()
+        }
         cachedSession = session
         do {
-            return try await sendRPC(on: session.webSocket, method: "Runtime.evaluate", params: [
+            return try await sendRPC(on: session.client, method: "Runtime.evaluate", params: [
                 "expression": expression,
                 "contextId": session.contextID,
                 "returnByValue": true
             ])
         } catch {
-            session.webSocket.cancel(with: .normalClosure, reason: nil)
-            if cachedSession?.webSocket === session.webSocket {
+            await session.client.close()
+            if cachedSession?.client === session.client {
                 cachedSession = nil
             }
             throw error
@@ -293,96 +524,54 @@ public actor CDPInPageTranslator: InPageTranslating {
 
     private func openIsolatedSession(for page: PageTarget) async throws -> IsolatedSession {
         guard let url = Self.validatedWebSocketURL(page.webSocketURL, port: port) else {
-            throw CDPError.requestFailed("untrusted websocket url")
+            throw CDPError.failed(.untrustedWebSocketURL)
         }
         let webSocket = urlSession.webSocketTask(with: url)
         webSocket.resume()
+        let transport = URLSessionWebSocketAdapter(task: webSocket)
+        let client = CDPWebSocketClient(transport: transport)
         do {
-            let frameTree = try await sendRPC(on: webSocket, method: "Page.getFrameTree", params: [:])
+            let frameTree = try await sendRPC(on: client, method: "Page.getFrameTree", params: [:])
             guard let frame = frameTree["frameTree"] as? [String: Any],
                   let rootFrame = frame["frame"] as? [String: Any],
                   let frameID = rootFrame["id"] as? String, !frameID.isEmpty else {
-                throw CDPError.requestFailed("missing root frame id")
+                throw CDPError.failed(.missingRootFrame)
             }
-            let world = try await sendRPC(on: webSocket, method: "Page.createIsolatedWorld", params: [
+            let world = try await sendRPC(on: client, method: "Page.createIsolatedWorld", params: [
                 "frameId": frameID,
                 "worldName": "GlobalTranslatorIsolated",
                 "grantUniveralAccess": false
             ])
             guard let contextID = world["executionContextId"] as? Int else {
-                throw CDPError.requestFailed("missing isolated executionContextId")
+                throw CDPError.failed(.missingContextID)
             }
             return IsolatedSession(
                 targetID: page.identifier,
                 webSocketURL: page.webSocketURL,
-                webSocket: webSocket,
+                transport: transport,
+                client: client,
                 contextID: contextID
             )
         } catch {
-            webSocket.cancel(with: .normalClosure, reason: nil)
+            await client.close()
             throw error
         }
     }
 
     private func rpc(webSocketURL: String, method: String, params: [String: Any]) async throws -> [String: Any] {
         guard let url = Self.validatedWebSocketURL(webSocketURL, port: port) else {
-            throw CDPError.requestFailed("untrusted websocket url")
+            throw CDPError.failed(.untrustedWebSocketURL)
         }
         let webSocket = urlSession.webSocketTask(with: url)
         webSocket.resume()
-        defer { webSocket.cancel(with: .normalClosure, reason: nil) }
-        return try await sendRPC(on: webSocket, method: method, params: params)
-    }
-
-    private func sendRPC(on webSocket: URLSessionWebSocketTask, method: String, params: [String: Any]) async throws -> [String: Any] {
-        let requestID = nextRPCID
-        nextRPCID &+= 1
-        if nextRPCID <= 0 { nextRPCID = 1 }
-        let body: [String: Any] = ["id": requestID, "method": method, "params": params]
-        let data = try JSONSerialization.data(withJSONObject: body)
-        try await webSocket.send(.string(String(decoding: data, as: UTF8.self)))
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            let message = try await Self.receive(webSocket, within: 5)
-            let payload: Data
-            switch message {
-            case .string(let text): payload = Data(text.utf8)
-            case .data(let bytes): payload = bytes
-            @unknown default: continue
-            }
-            guard let object = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else { continue }
-            if let event = object["method"] as? String, event.hasPrefix("Runtime.") { continue }
-            guard let identifier = object["id"] as? Int, identifier == requestID else { continue }
-            if let error = object["error"] as? [String: Any] {
-                throw CDPError.requestFailed(error["message"] as? String ?? "cdp error")
-            }
-            return object["result"] as? [String: Any] ?? [:]
-        }
-        throw CDPError.timeout
-    }
-
-    private enum CDPError: Error, CustomStringConvertible {
-        case requestFailed(String)
-        case timeout
-
-        var description: String {
-            switch self {
-            case .requestFailed(let message): return "cdp: \(message)"
-            case .timeout: return "cdp: timeout"
-            }
-        }
-    }
-
-    private static func receive(_ webSocket: URLSessionWebSocketTask, within seconds: Double) async throws -> URLSessionWebSocketTask.Message {
-        try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
-            group.addTask { try await webSocket.receive() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw CDPError.timeout
-            }
-            guard let first = try await group.next() else { throw CDPError.timeout }
-            group.cancelAll()
-            return first
+        let client = CDPWebSocketClient(transport: URLSessionWebSocketAdapter(task: webSocket))
+        do {
+            let result = try await sendRPC(on: client, method: method, params: params)
+            await client.close()
+            return result
+        } catch {
+            await client.close()
+            throw error
         }
     }
 
@@ -404,7 +593,7 @@ public actor CDPInPageTranslator: InPageTranslating {
     document.hasFocus() && document.visibilityState === 'visible'
     """
 
-    private static let extractScript = """
+    static let extractScript = """
     (() => {
       try {
       if (!window.__gtTranslator) window.__gtTranslator = { nodes: {}, nodeIds: new WeakMap(), next: 0 };
@@ -456,7 +645,7 @@ public actor CDPInPageTranslator: InPageTranslating {
         const entry = store.entries[id];
         if (entry && entry.translation === text) continue;
         if (entry && entry.source === text) {
-          pendingWrites.push([node, original.replace(text, entry.translation)]);
+          pendingWrites.push([node, original.replace(text, () => entry.translation)]);
           continue;
         }
         store.requested[id] = text;
@@ -467,7 +656,7 @@ public actor CDPInPageTranslator: InPageTranslating {
         pendingWrites[i][0].nodeValue = pendingWrites[i][1];
       }
       return JSON.stringify(results);
-      } catch (error) { return JSON.stringify({ error: String(error) }); }
+      } catch (error) { return JSON.stringify({ error: 'extract_failed' }); }
     })()
     """
 }

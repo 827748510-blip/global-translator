@@ -32,6 +32,35 @@ public enum PromptOptimizeMode: String, Codable, CaseIterable, Equatable, Hashab
         }
     }
 
+    public var generationTemperature: Double {
+        switch self {
+        case .communicationPolish:
+            return 0.35
+        case .taskInstruction:
+            return 0.2
+        case .wordingFix:
+            return 0.1
+        }
+    }
+
+    public var outputExpansionFactor: Double {
+        switch self {
+        case .communicationPolish:
+            return 1.8
+        case .taskInstruction:
+            return 3.0
+        case .wordingFix:
+            return 1.4
+        }
+    }
+
+    public func suggestedMaxTokens(forSourceCharacters count: Int, isLocal: Bool) -> Int {
+        let floor = isLocal ? 1_024 : 2_048
+        let ceiling = isLocal ? 4_096 : 8_192
+        let scaled = Int((Double(max(0, count)) * outputExpansionFactor).rounded(.up)) + (isLocal ? 256 : 512)
+        return min(ceiling, max(floor, scaled))
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let raw = try container.decode(String.self)

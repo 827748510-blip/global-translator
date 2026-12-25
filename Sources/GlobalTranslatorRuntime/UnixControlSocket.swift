@@ -46,16 +46,31 @@ public protocol RuntimeControlClient: Sendable {
 public final class UnixControlServer: @unchecked Sendable {
     public let socketURL: URL
 
+    private static let umaskLock = NSLock()
+    private let peerUIDResolver: @Sendable (Int32) -> uid_t?
     private let handler: @Sendable (ControlRequest) -> ControlResponse
     private let stateLock = NSLock()
     private var listener: Int32 = -1
     private var source: DispatchSourceRead?
 
-    public init(
+    public convenience init(
         socketURL: URL,
         handler: @escaping @Sendable (ControlRequest) -> ControlResponse
     ) {
+        self.init(
+            socketURL: socketURL,
+            peerUIDResolver: { Self.systemPeerUID($0) },
+            handler: handler
+        )
+    }
+
+    init(
+        socketURL: URL,
+        peerUIDResolver: @escaping @Sendable (Int32) -> uid_t?,
+        handler: @escaping @Sendable (ControlRequest) -> ControlResponse
+    ) {
         self.socketURL = socketURL
+        self.peerUIDResolver = peerUIDResolver
         self.handler = handler
     }
 
@@ -70,13 +85,13 @@ public final class UnixControlServer: @unchecked Sendable {
             throw RuntimeError.socketInUse
         }
         let parent = socketURL.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        } catch {
-            throw RuntimeError.ioFailure
-        }
-        guard !FileManager.default.fileExists(atPath: socketURL.path) else {
+        try prepareSecureParentDirectory(parent)
+        var existingStat = stat()
+        if Darwin.lstat(socketURL.path, &existingStat) == 0 {
             throw RuntimeError.socketInUse
+        }
+        guard errno == ENOENT else {
+            throw RuntimeError.ioFailure
         }
 
         let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -84,27 +99,7 @@ public final class UnixControlServer: @unchecked Sendable {
             throw RuntimeError.ioFailure
         }
         do {
-            var address = try makeUnixAddress(path: socketURL.path)
-            let bindResult = withUnsafePointer(to: &address.0) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
-                    Darwin.bind(descriptor, sockaddrPointer, address.1)
-                }
-            }
-            guard bindResult == 0 else {
-                Darwin.close(descriptor)
-                throw RuntimeError.socketInUse
-            }
-            guard Darwin.chmod(socketURL.path, mode_t(S_IRUSR | S_IWUSR)) == 0 else {
-                Darwin.close(descriptor)
-                try? FileManager.default.removeItem(at: socketURL)
-                throw RuntimeError.ioFailure
-            }
-            guard Darwin.listen(descriptor, 8) == 0,
-                  Darwin.fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0 else {
-                Darwin.close(descriptor)
-                try? FileManager.default.removeItem(at: socketURL)
-                throw RuntimeError.ioFailure
-            }
+            try bindAndPublishSocket(descriptor: descriptor, parent: parent)
             let readSource = DispatchSource.makeReadSource(
                 fileDescriptor: descriptor,
                 queue: DispatchQueue(label: "GlobalTranslatorRuntime.control")
@@ -119,11 +114,124 @@ public final class UnixControlServer: @unchecked Sendable {
             source = readSource
             readSource.resume()
         } catch let error as RuntimeError {
+            Darwin.close(descriptor)
             throw error
         } catch {
             Darwin.close(descriptor)
             throw RuntimeError.ioFailure
         }
+    }
+
+    private func prepareSecureParentDirectory(_ parent: URL) throws {
+        var parentStat = stat()
+        if Darwin.lstat(parent.path, &parentStat) == 0 {
+            guard (parentStat.st_mode & S_IFMT) == S_IFDIR,
+                  parentStat.st_uid == Darwin.geteuid() else {
+                throw RuntimeError.invalidPath
+            }
+            guard Darwin.chmod(parent.path, mode_t(0o700)) == 0 else {
+                throw RuntimeError.ioFailure
+            }
+            return
+        }
+        guard errno == ENOENT else {
+            throw RuntimeError.ioFailure
+        }
+        do {
+            try FileManager.default.createDirectory(
+                at: parent,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: 0o700)]
+            )
+        } catch {
+            throw RuntimeError.ioFailure
+        }
+        var createdStat = stat()
+        guard Darwin.lstat(parent.path, &createdStat) == 0,
+              (createdStat.st_mode & S_IFMT) == S_IFDIR,
+              createdStat.st_uid == Darwin.geteuid() else {
+            throw RuntimeError.invalidPath
+        }
+        guard Darwin.chmod(parent.path, mode_t(0o700)) == 0 else {
+            throw RuntimeError.ioFailure
+        }
+    }
+
+    /// Eliminates the `bind -> chmod(0600)` race window by binding and setting
+    /// `0600` inside a private `0700` staging directory created with `mkdtemp`,
+    /// listening, and atomically linking into `socketURL.path` (which fails
+    /// with `EEXIST` rather than overwriting an existing path). Falls back to
+    /// a locked `umask(0o177)` bind only if the staging path would exceed
+    /// `sockaddr_un.sun_path` capacity.
+    private func bindAndPublishSocket(descriptor: Int32, parent: URL) throws {
+        let maxSunPath = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+        let candidateStageLength = parent.path.utf8.count + "/.sXXXXXX/s".utf8.count + 1
+        if candidateStageLength <= maxSunPath, let stageDir = makeStagingDirectory(in: parent) {
+            let stageSocketPath = stageDir + "/s"
+            defer {
+                _ = Darwin.unlink(stageSocketPath)
+                _ = Darwin.rmdir(stageDir)
+            }
+            var address = try makeUnixAddress(path: stageSocketPath)
+            let bindResult = withUnsafePointer(to: &address.0) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                    Darwin.bind(descriptor, sockaddrPointer, address.1)
+                }
+            }
+            guard bindResult == 0 else {
+                throw RuntimeError.socketInUse
+            }
+            guard Darwin.chmod(stageSocketPath, mode_t(S_IRUSR | S_IWUSR)) == 0,
+                  Darwin.listen(descriptor, 8) == 0,
+                  Darwin.fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0 else {
+                throw RuntimeError.ioFailure
+            }
+            guard Darwin.link(stageSocketPath, socketURL.path) == 0 else {
+                throw errno == EEXIST ? RuntimeError.socketInUse : RuntimeError.ioFailure
+            }
+            return
+        }
+
+        var address = try makeUnixAddress(path: socketURL.path)
+        let bindResult: Int32 = Self.umaskLock.withLock {
+            let previousMask = Darwin.umask(mode_t(0o177))
+            defer { _ = Darwin.umask(previousMask) }
+            return withUnsafePointer(to: &address.0) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                    Darwin.bind(descriptor, sockaddrPointer, address.1)
+                }
+            }
+        }
+        guard bindResult == 0 else {
+            throw RuntimeError.socketInUse
+        }
+        guard Darwin.chmod(socketURL.path, mode_t(S_IRUSR | S_IWUSR)) == 0,
+              Darwin.listen(descriptor, 8) == 0,
+              Darwin.fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0 else {
+            _ = Darwin.unlink(socketURL.path)
+            throw RuntimeError.ioFailure
+        }
+    }
+
+    private func makeStagingDirectory(in parent: URL) -> String? {
+        var template = Array((parent.path + "/.sXXXXXX").utf8CString)
+        return template.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress, let created = Darwin.mkdtemp(base) else {
+                return nil
+            }
+            let path = String(cString: created)
+            _ = Darwin.chmod(path, mode_t(0o700))
+            return path
+        }
+    }
+
+    private static func systemPeerUID(_ descriptor: Int32) -> uid_t? {
+        var euid: uid_t = 0
+        var egid: gid_t = 0
+        guard Darwin.getpeereid(descriptor, &euid, &egid) == 0 else {
+            return nil
+        }
+        return euid
     }
 
     public func stop() {
@@ -202,6 +310,9 @@ public final class UnixControlServer: @unchecked Sendable {
 
     private func handleConnection(_ descriptor: Int32) {
         defer { _ = Darwin.close(descriptor) }
+        guard let peerUID = peerUIDResolver(descriptor), peerUID == Darwin.geteuid() else {
+            return
+        }
         var receiveTimeout = timeval(tv_sec: 1, tv_usec: 0)
         _ = withUnsafePointer(to: &receiveTimeout) { pointer in
             setsockopt(
@@ -282,7 +393,10 @@ public final class UnixControlServer: @unchecked Sendable {
     }
 
     private func unlinkOwnedSocket() {
-        guard FileManager.default.fileExists(atPath: socketURL.path), isSocketFile(socketURL.path) else {
+        var information = stat()
+        guard Darwin.lstat(socketURL.path, &information) == 0,
+              (information.st_mode & S_IFMT) == S_IFSOCK,
+              information.st_uid == Darwin.geteuid() else {
             return
         }
         _ = Darwin.unlink(socketURL.path)
@@ -415,12 +529,4 @@ private func makeUnixAddress(path: String) throws -> (sockaddr_un, socklen_t) {
     }
     let length = socklen_t(MemoryLayout<sa_family_t>.size + bytes.count)
     return (address, length)
-}
-
-private func isSocketFile(_ path: String) -> Bool {
-    var information = stat()
-    guard Darwin.lstat(path, &information) == 0 else {
-        return false
-    }
-    return (information.st_mode & S_IFMT) == S_IFSOCK
 }

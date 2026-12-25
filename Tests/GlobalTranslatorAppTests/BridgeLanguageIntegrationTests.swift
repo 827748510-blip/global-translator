@@ -96,10 +96,12 @@ final class BridgeLanguageFixture {
     }
 
     func port() async throws -> UInt16 {
-        for _ in 0..<200 {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
             if let port = server.boundPort { return port }
             try await Task.sleep(for: .milliseconds(10))
         }
+        if let port = server.boundPort { return port }
         throw TranslationError.networkFailure
     }
 
@@ -119,6 +121,7 @@ final class BridgeLanguageFixture {
 }
 
 @MainActor
+@Suite(.serialized)
 struct BridgeLanguageIntegrationTests {
     @Test(arguments: [BackendKind.local, .deepSeekCloud])
     func hanOnlyJapaneseReachesTheRealAdapterAndReturnsChinese(_ kind: BackendKind) async throws {

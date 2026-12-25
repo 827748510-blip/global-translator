@@ -77,6 +77,47 @@ struct CaptureReadinessTests {
         #expect(screenshot.callCount == 0)
     }
 
+    @Test
+    func pageTextValidationAllowsMissingWindowPermissionsButBlocksProtection() throws {
+        let missingWindowPermissions = PermissionSnapshot(
+            accessibilityTrusted: false,
+            screenCaptureAuthorized: false,
+            secureInputEnabled: false,
+            sessionLocked: false
+        )
+        try missingWindowPermissions.validateCapture(source: .pageText)
+
+        let secureInput = PermissionSnapshot(
+            accessibilityTrusted: true,
+            screenCaptureAuthorized: true,
+            secureInputEnabled: true,
+            sessionLocked: false
+        )
+        #expect(throws: CaptureError.protected(.secureInput)) {
+            try secureInput.validateCapture(source: .pageText)
+        }
+
+        let sessionLocked = PermissionSnapshot(
+            accessibilityTrusted: true,
+            screenCaptureAuthorized: true,
+            secureInputEnabled: false,
+            sessionLocked: true
+        )
+        #expect(throws: CaptureError.protected(.sessionLocked)) {
+            try sessionLocked.validateCapture(source: .pageText)
+        }
+
+        let bothProtected = PermissionSnapshot(
+            accessibilityTrusted: false,
+            screenCaptureAuthorized: false,
+            secureInputEnabled: true,
+            sessionLocked: true
+        )
+        #expect(throws: CaptureError.protected(.secureInput)) {
+            try bothProtected.validateCapture(source: .pageText)
+        }
+    }
+
     private static let window = ActiveWindowDescriptor(pid: 42, bundleIdentifier: "qa.capture", windowID: 17, frame: CGRect(x: 0, y: 0, width: 800, height: 600), revision: 1)
     private static func region(text: String) -> TextRegion {
         TextRegion(id: UUID(), sourceText: text, screenFrame: CGRect(x: 30, y: 30, width: 600, height: 200), confidence: 1, source: .accessibility, windowRevision: 1)
