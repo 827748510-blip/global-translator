@@ -119,6 +119,18 @@ enum CGImageUtilities {
         padding: Int = 24,
         minimumTargetLongEdge: Int = 900
     ) -> CGImage? {
+        paddedForOCRWithLayout(
+            image,
+            padding: padding,
+            minimumTargetLongEdge: minimumTargetLongEdge
+        )?.image
+    }
+
+    static func paddedForOCRWithLayout(
+        _ image: CGImage,
+        padding: Int = 24,
+        minimumTargetLongEdge: Int = 900
+    ) -> (image: CGImage, contentNormalizedRect: CGRect)? {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0 else { return nil }
@@ -140,7 +152,7 @@ enum CGImageUtilities {
             isDarkBackground = false
         }
         let space = CGColorSpace(name: CGColorSpace.sRGB) ?? rgbColorSpace
-        return autoreleasepool {
+        let rendered: CGImage? = autoreleasepool {
             guard let context = CGContext(
                 data: nil,
                 width: totalW,
@@ -160,6 +172,14 @@ enum CGImageUtilities {
             context.draw(image, in: CGRect(x: safePadding, y: safePadding, width: contentW, height: contentH))
             return context.makeImage()
         }
+        guard let rendered else { return nil }
+        let contentRect = CGRect(
+            x: Double(safePadding) / Double(totalW),
+            y: Double(safePadding) / Double(totalH),
+            width: Double(contentW) / Double(totalW),
+            height: Double(contentH) / Double(totalH)
+        )
+        return (rendered, contentRect)
     }
 
     private static func rgbaContext(width: Int, height: Int) -> CGContext? {

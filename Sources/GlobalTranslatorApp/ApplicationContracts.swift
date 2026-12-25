@@ -43,11 +43,43 @@ public protocol TranslationBackendFactory: Sendable {
         credentials: any CredentialStoring
     ) throws -> any TranslationBackend
 
+    func makeBridgeBackend(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring
+    ) throws -> any TranslationBackend
+
     func healthCheck(
         kind: BackendKind,
         configuration: AppConfiguration,
         credentials: any CredentialStoring
     ) async -> BackendHealth
+
+    func healthCheck(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring,
+        includeInferenceProbe: Bool
+    ) async -> BackendHealth
+}
+
+public extension TranslationBackendFactory {
+    func makeBridgeBackend(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring
+    ) throws -> any TranslationBackend {
+        try makeBackend(kind: kind, configuration: configuration, credentials: credentials)
+    }
+
+    func healthCheck(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring,
+        includeInferenceProbe _: Bool
+    ) async -> BackendHealth {
+        await healthCheck(kind: kind, configuration: configuration, credentials: credentials)
+    }
 }
 
 /// Caches one serial local backend per factory so overlay coalescing and
@@ -105,8 +137,7 @@ public struct LiveTranslationBackendFactory: TranslationBackendFactory, Sendable
                 model: configuration.deepSeekModel
             )
         case .local:
-            // Separate coalescers so overlay cancel-all cannot abort the
-            // bridge waiter; both wrap the same serial Ollama slot.
+            // Overlay uses a preemptive coalescer wrapping the shared serial Ollama slot.
             return CoalescingTranslationBackend(base: try localSerial.backend(
                 baseURL: configuration.localBaseURL,
                 model: configuration.localModel,
@@ -115,12 +146,59 @@ public struct LiveTranslationBackendFactory: TranslationBackendFactory, Sendable
         }
     }
 
+    /// Extension-bridge requests carry distinct page chunks/tabs and must never
+    /// preempt each other; connect directly to the shared serial Ollama slot.
+    public func makeBridgeBackend(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring
+    ) throws -> any TranslationBackend {
+        switch kind {
+        case .deepSeekCloud:
+            return DeepSeekBackend(
+                transport: transport,
+                credentialStore: credentials,
+                model: configuration.deepSeekModel
+            )
+        case .local:
+            return try localSerial.backend(
+                baseURL: configuration.localBaseURL,
+                model: configuration.localModel,
+                transport: localTransport
+            )
+        }
+    }
+
     public func healthCheck(
         kind: BackendKind,
         configuration: AppConfiguration,
         credentials: any CredentialStoring
     ) async -> BackendHealth {
+        await healthCheck(
+            kind: kind,
+            configuration: configuration,
+            credentials: credentials,
+            includeInferenceProbe: true
+        )
+    }
+
+    public func healthCheck(
+        kind: BackendKind,
+        configuration: AppConfiguration,
+        credentials: any CredentialStoring,
+        includeInferenceProbe: Bool
+    ) async -> BackendHealth {
         do {
+            if kind == .local && !includeInferenceProbe {
+                // Lightweight `/models`-only check bypasses the global serial
+                // inference lock so background retries never block 划词/截图.
+                let probe = try LocalOpenAIBackend(
+                    baseURL: configuration.localBaseURL,
+                    model: configuration.localModel,
+                    transport: localTransport
+                )
+                return await probe.lightweightHealthCheck()
+            }
             let backend = try makeBackend(kind: kind, configuration: configuration, credentials: credentials)
             return await backend.healthCheck()
         } catch let error as EndpointValidationError {
@@ -223,10 +301,23 @@ public protocol TranslationCoordinating: Sendable {
         visionFallbackEnabled: Bool
     ) async throws -> EngineOutput
     func completePlain(system: String, user: String, backend: BackendKind) async throws -> String
+    func completePlain(
+        system: String,
+        user: String,
+        backend: BackendKind,
+        options: PlainCompletionOptions
+    ) async throws -> String
     func streamPlain(
         system: String,
         user: String,
         backend: BackendKind,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String
+    func streamPlain(
+        system: String,
+        user: String,
+        backend: BackendKind,
+        options: PlainCompletionOptions,
         onDelta: @escaping @Sendable (String) async -> Void
     ) async throws -> String
 }
@@ -240,6 +331,14 @@ public extension TranslationCoordinating {
     func completePlain(system: String, user: String, backend: BackendKind) async throws -> String {
         throw TranslationError.invalidConfiguration("plain completion is not supported")
     }
+    func completePlain(
+        system: String,
+        user: String,
+        backend: BackendKind,
+        options _: PlainCompletionOptions
+    ) async throws -> String {
+        try await completePlain(system: system, user: user, backend: backend)
+    }
     func streamPlain(
         system: String,
         user: String,
@@ -251,6 +350,15 @@ public extension TranslationCoordinating {
             await onDelta(result)
         }
         return result
+    }
+    func streamPlain(
+        system: String,
+        user: String,
+        backend: BackendKind,
+        options _: PlainCompletionOptions,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        try await streamPlain(system: system, user: user, backend: backend, onDelta: onDelta)
     }
 }
 
@@ -400,6 +508,7 @@ public typealias SelectionPointerMonitorFactory = @MainActor () -> any Selection
 public typealias RegionSelectorFactory = @MainActor () -> any RegionSelectionPresenting
 public typealias RegionCapturerFactory = @MainActor () -> any RegionScreenCapturing
 public typealias RegionOCRFactory = @MainActor () -> any RegionTextRecognizing
+public typealias ScreenshotTranslatedImagePresenterFactory = @MainActor () -> any ScreenshotTranslatedImagePresenting
 public typealias HotkeyRegistrarFactory = @MainActor () -> any HotkeyRegistering
 public typealias CoordinatorFactory = @Sendable ([any TranslationBackend], EngineEventSink?) -> any TranslationCoordinating
 public typealias SchedulerFactory = @MainActor (
@@ -429,6 +538,7 @@ public struct ApplicationControllerComponents {
     public let regionOCRFactory: RegionOCRFactory
     public let hotkeyRegistrarFactory: HotkeyRegistrarFactory
     public let screenshotPopoverFactory: SelectionPopoverFactory
+    public let screenshotTranslatedImagePresenterFactory: ScreenshotTranslatedImagePresenterFactory
     public let coordinatorFactory: CoordinatorFactory
     public let schedulerFactory: SchedulerFactory
     public let logger: any AppRuntimeLogger
@@ -453,6 +563,7 @@ public struct ApplicationControllerComponents {
         regionOCRFactory: @escaping RegionOCRFactory = { NullRegionOCR() },
         hotkeyRegistrarFactory: @escaping HotkeyRegistrarFactory = { NullHotkeyRegistrar() },
         screenshotPopoverFactory: @escaping SelectionPopoverFactory = { NullSelectionPopover() },
+        screenshotTranslatedImagePresenterFactory: @escaping ScreenshotTranslatedImagePresenterFactory = { NullScreenshotTranslatedImagePresenter() },
         coordinatorFactory: @escaping CoordinatorFactory,
         schedulerFactory: @escaping SchedulerFactory,
         logger: any AppRuntimeLogger,
@@ -475,6 +586,7 @@ public struct ApplicationControllerComponents {
         self.regionOCRFactory = regionOCRFactory
         self.hotkeyRegistrarFactory = hotkeyRegistrarFactory
         self.screenshotPopoverFactory = screenshotPopoverFactory
+        self.screenshotTranslatedImagePresenterFactory = screenshotTranslatedImagePresenterFactory
         self.coordinatorFactory = coordinatorFactory
         self.schedulerFactory = schedulerFactory
         self.logger = logger

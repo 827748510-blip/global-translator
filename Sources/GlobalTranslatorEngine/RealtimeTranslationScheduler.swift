@@ -45,7 +45,7 @@ public final class RealtimeTranslationScheduler {
         snapshot: CaptureSnapshot,
         backend: BackendKind,
         modelIdentifier: String,
-        visionFallbackEnabled: Bool
+        visionFallbackEnabled: Bool = false
     ) {
         pendingTask?.cancel()
         submissionToken &+= 1

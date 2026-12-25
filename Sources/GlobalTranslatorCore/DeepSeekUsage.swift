@@ -125,7 +125,9 @@ public final class DeepSeekUsageStore: @unchecked Sendable {
         lastUpdatedAt = Date()
         lock.unlock()
 
-        NotificationCenter.default.post(name: .deepSeekUsageDidChange, object: nil)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .deepSeekUsageDidChange, object: nil)
+        }
     }
 
     public func snapshot() -> DeepSeekUsageSnapshot {
@@ -155,7 +157,9 @@ public final class DeepSeekUsageStore: @unchecked Sendable {
         lastUpdatedAt = nil
         lock.unlock()
 
-        NotificationCenter.default.post(name: .deepSeekUsageDidChange, object: nil)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .deepSeekUsageDidChange, object: nil)
+        }
     }
 }
 

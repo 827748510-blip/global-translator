@@ -22,9 +22,16 @@ func validateTranslationResult(
     guard actualSet == expectedIDs else {
         throw TranslationError.invalidResponse("translation IDs do not match request")
     }
+    let sourceCountByID = Dictionary(
+        expectedRequest.items.map { ($0.id, $0.sourceText.count) },
+        uniquingKeysWith: { max($0, $1) }
+    )
     guard result.translations.allSatisfy({
         let text = $0.simplifiedChineseText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !text.isEmpty && text.count <= 4_000
+        let limit = TranslationRequestValidator.outputCharacterLimit(
+            sourceCharacters: sourceCountByID[$0.segmentId] ?? 0
+        )
+        return !text.isEmpty && text.count <= limit
     }) else {
         throw TranslationError.invalidResponse("translation text is empty or too long")
     }

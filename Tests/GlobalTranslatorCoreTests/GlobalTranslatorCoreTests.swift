@@ -396,6 +396,59 @@ struct GlobalTranslatorCoreTests {
     }
 
     @Test
+    func localMaxTokensScalesMidLengthChineseToEnglishAboveOverlayBudget() async throws {
+        // 280 Chinese chars -> English: effective length 560 > 320, so max_tokens
+        // scales to 688 instead of truncating at the 128-token overlay budget.
+        let zhToEn280 = LocalOpenAIBackend.maxTokens(
+            itemCount: 1,
+            sourceCharacters: 280,
+            expansion: SelectionTranslationDirection.toEnglish.outputExpansion
+        )
+        #expect(zhToEn280 == 688)
+        #expect(zhToEn280 > 256)
+
+        #expect(LocalOpenAIBackend.maxTokens(
+            itemCount: 1,
+            sourceCharacters: 200,
+            expansion: SelectionTranslationDirection.toEnglish.outputExpansion
+        ) == 528)
+        #expect(LocalOpenAIBackend.maxTokens(
+            itemCount: 1,
+            sourceCharacters: 160,
+            expansion: SelectionTranslationDirection.toEnglish.outputExpansion
+        ) == 128)
+        #expect(LocalOpenAIBackend.maxTokens(
+            itemCount: 1,
+            sourceCharacters: 161,
+            expansion: SelectionTranslationDirection.toEnglish.outputExpansion
+        ) == 450)
+        #expect(LocalOpenAIBackend.maxTokens(
+            itemCount: 1,
+            sourceCharacters: 280,
+            expansion: SelectionTranslationDirection.toChinese.outputExpansion
+        ) == 128)
+
+        let id = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let chinese280 = String(repeating: "汉", count: 280)
+        let transport = FakeTransport(responses: [
+            HTTPResponse(statusCode: 200, headers: [:], body: try chatEnvelope(["0": "Translated English paragraph."]))
+        ])
+        let backend = try LocalOpenAIBackend(
+            baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
+            model: "qwen-local",
+            transport: transport
+        )
+        _ = try await backend.translate(TranslationRequest(
+            windowRevision: 1,
+            items: [TranslationItem(id: id, sourceText: chinese280)],
+            targetLanguage: "en"
+        ))
+        let body = try #require(await transport.requests.first?.httpBody)
+        let object = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(intValue(object["max_tokens"]) == 688)
+    }
+
+    @Test
     func localPlainCompletionOmitsJsonObjectAndUsesGenericPrompt() async throws {
         let transport = FakeTransport(responses: [
             HTTPResponse(statusCode: 200, headers: [:], body: try chatEnvelope("主体：雨中女孩，电影感布光。"))

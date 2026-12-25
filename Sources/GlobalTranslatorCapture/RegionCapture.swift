@@ -253,18 +253,18 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         guard ScreenshotTranslateSupport.isUsableRegion(rect) else {
             throw CaptureError.invalidWindow
         }
-        guard let screen = owningScreen(for: rect) else {
+        guard let target = await owningDisplayTarget(for: rect) else {
             throw CaptureError.captureFailed
         }
-        let displayID = Self.displayID(of: screen)
+        let displayID = target.displayID
         let sourceRect = RegionCaptureGeometry.displayLocalSourceRect(
             selection: rect,
-            screenFrame: screen.frame
+            screenFrame: target.frame
         )
         guard ScreenshotTranslateSupport.isUsableRegion(sourceRect) else {
             throw CaptureError.invalidWindow
         }
-        let scale = max(screen.backingScaleFactor, 1)
+        let scale = target.scale
         let outputWidth = max(1, Int((sourceRect.width * scale).rounded()))
         let outputHeight = max(1, Int((sourceRect.height * scale).rounded()))
         let targetSize = ScreenCaptureKitWindowCapturer.outputSize(
@@ -318,7 +318,7 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         return RegionCaptureFallback.croppedIfFullDisplay(
             image,
             selection: rect,
-            screenFrame: screen.frame,
+            screenFrame: target.frame,
             scale: scale
         )
     }
@@ -391,29 +391,43 @@ public final class ScreenCaptureKitRegionCapturer: RegionScreenCapturing, @unche
         return (screen.deviceDescription[key] as? CGDirectDisplayID) ?? 0
     }
 
-    private func owningScreen(for rect: CGRect) -> NSScreen? {
-        let screens = NSScreen.screens
-        if let containing = screens.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) {
-            return containing
+    private func owningDisplayTarget(for rect: CGRect) async -> DisplayTarget? {
+        await MainActor.run {
+            let screens = NSScreen.screens
+            let chosen: NSScreen?
+            if let containing = screens.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) {
+                chosen = containing
+            } else {
+                chosen = screens.max(by: { lhs, rhs in
+                    let lInt = lhs.frame.intersection(rect)
+                    let rInt = rhs.frame.intersection(rect)
+                    let lArea = (lInt.isNull || lInt.isEmpty) ? 0 : lInt.width * lInt.height
+                    let rArea = (rInt.isNull || rInt.isEmpty) ? 0 : rInt.width * rInt.height
+                    return lArea < rArea
+                })
+            }
+            guard let chosen else { return nil }
+            return DisplayTarget(
+                displayID: Self.displayID(of: chosen),
+                frame: chosen.frame,
+                scale: max(chosen.backingScaleFactor, 1)
+            )
         }
-        return screens.max(by: { lhs, rhs in
-            lhs.frame.intersection(rect).width * lhs.frame.intersection(rect).height
-                < rhs.frame.intersection(rect).width * rhs.frame.intersection(rect).height
-        })
     }
 
     private func captureImage(
         filter: SCContentFilter,
         configuration: SCStreamConfiguration
     ) async throws -> CGImage {
-        try await withCheckedThrowingContinuation { continuation in
+        let boxed: SendableCGImageBox = try await ScreenshotCaptureTimeout.runWithTimeout { finish in
             SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, _ in
                 if let image {
-                    continuation.resume(returning: image)
+                    finish(.success(SendableCGImageBox(image: image)))
                 } else {
-                    continuation.resume(throwing: CaptureError.captureFailed)
+                    finish(.failure(CaptureError.captureFailed))
                 }
             }
         }
+        return boxed.image
     }
 }

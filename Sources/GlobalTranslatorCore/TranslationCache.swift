@@ -36,7 +36,7 @@ public actor TranslationCache {
     public typealias Key = TranslationCacheKey
 
     private struct Node {
-        let key: TranslationCacheKey
+        var key: TranslationCacheKey?
         var value: String
         var byteCost: Int
         var prev: Int?
@@ -182,6 +182,14 @@ public actor TranslationCache {
         insertAtFront(index)
     }
 
+    var retainedFreeSlotKeyCount: Int {
+        freeIndices.reduce(into: 0) { count, index in
+            if nodes[index].key != nil {
+                count += 1
+            }
+        }
+    }
+
     private func unlinkAndFree(_ index: Int) {
         guard nodes[index].active else { return }
         let prev = nodes[index].prev
@@ -199,7 +207,9 @@ public actor TranslationCache {
         totalBytes -= nodes[index].byteCost
         activeCount -= 1
         nodes[index].active = false
+        nodes[index].key = nil
         nodes[index].value = ""
+        nodes[index].byteCost = 0
         nodes[index].prev = nil
         nodes[index].next = nil
         freeIndices.append(index)
@@ -208,8 +218,9 @@ public actor TranslationCache {
     private func evictIfNeeded() {
         while activeCount > capacity || totalBytes > maxTotalBytes {
             guard let oldest = tail else { break }
-            let key = nodes[oldest].key
-            indices.removeValue(forKey: key)
+            if let key = nodes[oldest].key {
+                indices.removeValue(forKey: key)
+            }
             unlinkAndFree(oldest)
         }
     }

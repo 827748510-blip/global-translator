@@ -211,61 +211,102 @@ public final class VisionFrameworkRecognizer: VisionTextRecognizing, @unchecked 
         try Task.checkCancellation()
         let languages = recognitionLanguages
         let sendableImage = SendableCGImage(image)
-        return try await withCheckedThrowingContinuation { continuation in
-            Self.ocrQueue.async {
-                Self.ocrConcurrencyLimiter.wait()
-                defer { Self.ocrConcurrencyLimiter.signal() }
-                autoreleasepool {
-                    let shouldCheckCache = Self.fallbackState.withLock { state -> Bool in
-                        if !state.didCheckStartupCache {
-                            state.didCheckStartupCache = true
-                            return true
+        let cancelledFlag = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                Self.ocrQueue.async {
+                    Self.ocrConcurrencyLimiter.wait()
+                    defer { Self.ocrConcurrencyLimiter.signal() }
+                    if cancelledFlag.withLock({ $0 }) {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    autoreleasepool {
+                        let shouldCheckCache = Self.fallbackState.withLock { state -> Bool in
+                            if !state.didCheckStartupCache {
+                                state.didCheckStartupCache = true
+                                return true
+                            }
+                            return false
                         }
-                        return false
-                    }
-                    if shouldCheckCache {
-                        VisionE5RTCacheRepair.repairIfCorrupted(in: VisionE5RTCacheRepair.defaultCacheRoot())
-                    }
-
-                    let preferNonANE = Self.fallbackState.withLock { $0.preferNonANE }
-                    var attempts: [(ComputePreference, OCRRecognitionLevel)] = preferNonANE
-                        ? [(.gpu, level), (.cpu, level)]
-                        : [(.automatic, level), (.gpu, level), (.cpu, level)]
-                    if level == .accurate {
-                        attempts.append((.cpu, .fast))
-                    }
-
-                    var lastError: Error?
-                    for (index, attempt) in attempts.enumerated() {
-                        let targetImage: CGImage
-                        if index == 0 {
-                            targetImage = sendableImage.image
-                        } else {
-                            targetImage = CGImageUtilities.normalizedSRGB(sendableImage.image) ?? sendableImage.image
+                        if shouldCheckCache {
+                            VisionE5RTCacheRepair.repairIfCorrupted(in: VisionE5RTCacheRepair.defaultCacheRoot())
                         }
-                        do {
-                            let observations = try Self.performVisionRequest(
-                                image: targetImage,
-                                level: attempt.1,
-                                languages: languages,
-                                compute: attempt.0
-                            )
-                            continuation.resume(returning: observations)
-                            return
-                        } catch {
-                            lastError = error
-                            if attempt.0 == .automatic {
-                                VisionE5RTCacheRepair.purgeCache(in: VisionE5RTCacheRepair.defaultCacheRoot())
-                                Self.fallbackState.withLock { state in
-                                    state.preferNonANE = true
+
+                        let preferNonANE = Self.fallbackState.withLock { $0.preferNonANE }
+                        var attempts: [(ComputePreference, OCRRecognitionLevel)] = preferNonANE
+                            ? [(.gpu, level), (.cpu, level)]
+                            : [(.automatic, level), (.gpu, level), (.cpu, level)]
+                        if level == .accurate {
+                            attempts.append((.cpu, .fast))
+                        }
+
+                        var lastError: Error?
+                        var normalizedImage: CGImage?
+                        var didNormalize = false
+                        for (index, attempt) in attempts.enumerated() {
+                            if cancelledFlag.withLock({ $0 }) {
+                                continuation.resume(throwing: CancellationError())
+                                return
+                            }
+                            let targetImage: CGImage
+                            if index == 0 {
+                                targetImage = sendableImage.image
+                            } else {
+                                if !didNormalize {
+                                    didNormalize = true
+                                    normalizedImage = CGImageUtilities.normalizedSRGB(sendableImage.image)
+                                }
+                                targetImage = normalizedImage ?? sendableImage.image
+                            }
+                            do {
+                                let observations = try Self.performVisionRequest(
+                                    image: targetImage,
+                                    level: attempt.1,
+                                    languages: languages,
+                                    compute: attempt.0
+                                )
+                                continuation.resume(returning: observations)
+                                return
+                            } catch {
+                                lastError = error
+                                if attempt.0 == .automatic && Self.isE5RTOrANEError(error) {
+                                    VisionE5RTCacheRepair.purgeCache(in: VisionE5RTCacheRepair.defaultCacheRoot())
+                                    Self.fallbackState.withLock { state in
+                                        state.preferNonANE = true
+                                    }
                                 }
                             }
                         }
+                        continuation.resume(throwing: lastError ?? CaptureError.captureFailed)
                     }
-                    continuation.resume(throwing: lastError ?? CaptureError.captureFailed)
                 }
             }
+        } onCancel: {
+            cancelledFlag.withLock { $0 = true }
         }
+    }
+
+    static func isE5RTOrANEError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 6 {
+            depth += 1
+            let haystack = "\(nsError.domain) \(nsError.localizedDescription) \(String(describing: nsError.userInfo))"
+                .lowercased()
+            if haystack.contains("e5rt")
+                || haystack.contains("e5bundle")
+                || haystack.contains("espresso")
+                || haystack.contains("neural engine")
+                || haystack.contains("com.apple.ane")
+                || haystack.contains("anecompiler")
+                || haystack.contains("anef") {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     private static func performVisionRequest(

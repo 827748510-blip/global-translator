@@ -82,7 +82,7 @@ public final class ActiveWindowMonitor {
     private var axCoalesceTask: Task<Void, Never>?
     private var axCoalesceInvalidates = false
     private let intervalNanoseconds: UInt64 = 250_000_000
-    private let axLookupQueue = DispatchQueue(label: "GlobalTranslator.axWindowLookup", qos: .userInitiated)
+    nonisolated let axLookupQueue = DispatchQueue(label: "GlobalTranslator.axWindowLookup", qos: .userInitiated)
     private var asyncLookupGeneration: UInt64 = 0
     private var visualUpdatesEnabled = false
     private var captureRetryCount = 0
@@ -178,6 +178,7 @@ public final class ActiveWindowMonitor {
             visualUpdates.stop()
             return
         }
+        visualTask?.cancel()
         visualTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
             await self.visualUpdates.watch(current)

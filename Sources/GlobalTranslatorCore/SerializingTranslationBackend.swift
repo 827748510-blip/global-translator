@@ -40,6 +40,13 @@ public actor SerializingTranslationBackend: TranslationBackend {
         return await base.healthCheck()
     }
 
+    /// Lightweight metadata probe (e.g. `/models`) does not run generation and
+    /// therefore bypasses the serial execution lock so background retries never
+    /// starve foreground interactive translation.
+    public func lightweightHealthCheck() async -> BackendHealth {
+        await base.lightweightHealthCheck()
+    }
+
     public func cancelOutstandingRequests() async {
         // Overlay and the extension bridge share this slot. Cancelling here
         // would abort whichever pipeline currently holds Ollama, including
@@ -55,11 +62,15 @@ public actor SerializingTranslationBackend: TranslationBackend {
     }
 
     public func completePlain(system: String, user: String) async throws -> String {
+        try await completePlain(system: system, user: user, options: .default)
+    }
+
+    public func completePlain(system: String, user: String, options: PlainCompletionOptions) async throws -> String {
         try Task.checkCancellation()
         try await acquire()
         defer { release() }
         try Task.checkCancellation()
-        return try await base.completePlain(system: system, user: user)
+        return try await base.completePlain(system: system, user: user, options: options)
     }
 
     public func streamPlain(
@@ -67,11 +78,20 @@ public actor SerializingTranslationBackend: TranslationBackend {
         user: String,
         onDelta: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
+        try await streamPlain(system: system, user: user, options: .default, onDelta: onDelta)
+    }
+
+    public func streamPlain(
+        system: String,
+        user: String,
+        options: PlainCompletionOptions,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
         try Task.checkCancellation()
         try await acquire()
         defer { release() }
         try Task.checkCancellation()
-        return try await base.streamPlain(system: system, user: user, onDelta: onDelta)
+        return try await base.streamPlain(system: system, user: user, options: options, onDelta: onDelta)
     }
 
     private func acquire() async throws {

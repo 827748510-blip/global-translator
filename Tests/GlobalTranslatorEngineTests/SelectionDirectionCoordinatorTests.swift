@@ -7,7 +7,7 @@ import Testing
 struct SelectionDirectionCoordinatorTests {
     @Test
     func coordinatorThreadsTargetLanguageIntoRequestAndCacheKey() async throws {
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             TranslationResult(
                 windowRevision: request.windowRevision,
                 translations: request.items.map { Translation(segmentId: $0.id, simplifiedChineseText: "译") }
@@ -44,7 +44,7 @@ struct SelectionDirectionCoordinatorTests {
 
     @Test
     func cacheSeparatesChineseAndEnglishTranslationsOfTheSameText() async throws {
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             TranslationResult(
                 windowRevision: request.windowRevision,
                 translations: request.items.map {

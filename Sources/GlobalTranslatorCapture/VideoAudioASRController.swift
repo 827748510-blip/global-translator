@@ -327,6 +327,7 @@ public final class VideoAudioASRController: @unchecked Sendable {
         oldStart?.cancel()
         oldTranscribe?.cancel()
         capturer.stop()
+        transcriber.stop()
         apply(status: status, message: message, running: false)
         if wasRunning {
             onEvent("video_asr_stop", [:])

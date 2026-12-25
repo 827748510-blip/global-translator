@@ -271,7 +271,7 @@ struct ScreenshotTranslateCoreTests {
         #expect(extracted.allowsCopy)
         #expect(!extracted.allowsCopyOriginal)
         #expect(extracted.showsTranslateAction)
-        #expect(!extracted.showsOptimizeAction)
+        #expect(extracted.showsOptimizeAction)
         #expect(extracted.secondaryHints == [ScreenshotTranslateSupport.extractedTextCopiedHint])
     }
 

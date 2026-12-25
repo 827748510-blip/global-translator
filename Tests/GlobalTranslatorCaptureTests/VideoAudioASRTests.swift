@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import Testing
@@ -96,6 +97,61 @@ struct WhisperCppTranscriberTests {
         await #expect(throws: WhisperTranscribeError.unavailable) {
             _ = try await transcriber.transcribeEnglish(pcm16Mono16k: Data([0, 0]))
         }
+    }
+
+    @Test
+    func whisperServerHealthAcceptsOnlyValid200SignatureAndChecksPortOwnership() {
+        #expect(WhisperServerHealth.isValidHealthResponse(statusCode: 200, body: Data(#"{"status":"ok"}"#.utf8)))
+        #expect(WhisperServerHealth.isValidHealthResponse(statusCode: 200, body: Data("<html>whisper.cpp /inference</html>".utf8)))
+        #expect(!WhisperServerHealth.isValidHealthResponse(statusCode: 401, body: Data("unauthorized".utf8)))
+        #expect(!WhisperServerHealth.isValidHealthResponse(statusCode: 404, body: Data("not found".utf8)))
+        #expect(!WhisperServerHealth.isValidHealthResponse(statusCode: 200, body: Data("<html>unrelated app</html>".utf8)))
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        #expect(bound)
+        #expect(Darwin.listen(fd, 1) == 0)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &len) == 0
+            }
+        }
+        #expect(named)
+        let port = UInt16(bigEndian: addr.sin_port)
+        let selfPID = pid_t(ProcessInfo.processInfo.processIdentifier)
+        #expect(WhisperServerHealth.processOwnsListeningPort(pid: selfPID, port: port))
+        #expect(!WhisperServerHealth.processOwnsListeningPort(pid: selfPID, port: port == 65_535 ? 65_534 : port + 1))
+    }
+
+    @Test
+    func foundationWhisperRunnerCancelsAndReapsHangingProcess() async {
+        let runner = FoundationWhisperProcessRunner()
+        let task = Task {
+            try await runner.run(
+                binary: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["10"],
+                timeout: 10
+            )
+        }
+        try? await Task.sleep(for: .milliseconds(60))
+        let start = ContinuousClock.now
+        task.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        #expect(ContinuousClock.now - start < .seconds(2))
     }
 }
 
@@ -293,6 +349,35 @@ struct VideoAudioASRControllerTests {
         #expect(!protectedSnap.running)
         #expect(protectedSnap.cues.isEmpty)
         #expect(capturer.stopCount >= 1)
+    }
+
+    @Test
+    func stoppingVideoASRAlsoStopsPersistentTranscriber() {
+        let capturer = MockSystemAudioCapturer()
+        let transcriber = StopTrackingWhisper()
+        let controller = VideoAudioASRController(
+            permissions: FakePermissionController(snapshot: .allGranted),
+            locate: { WhisperCppLocator(binaryURL: URL(fileURLWithPath: "/bin/echo"), modelURL: URL(fileURLWithPath: "/tmp/model.bin")) },
+            capturer: capturer,
+            transcriber: transcriber
+        )
+        controller.stop()
+        #expect(transcriber.stopCount >= 1)
+    }
+}
+
+final class StopTrackingWhisper: SpeechTranscribing, @unchecked Sendable {
+    let isAvailable = true
+    private let lock = NSLock()
+    private var _stopCount = 0
+    var stopCount: Int { lock.withLock { _stopCount } }
+
+    func transcribeEnglish(pcm16Mono16k _: Data) async throws -> WhisperTranscript {
+        WhisperTranscript(text: "ok", duration: 1)
+    }
+
+    func stop() {
+        lock.withLock { _stopCount += 1 }
     }
 }
 

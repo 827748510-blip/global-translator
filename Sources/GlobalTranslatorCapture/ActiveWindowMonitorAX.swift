@@ -116,8 +116,17 @@ extension ActiveWindowMonitor {
         observer = created
         observedApplication = application
         observedPID = pid
-        if let focused = copyElement(application, kAXFocusedWindowAttribute as CFString) {
-            registerWindowNotifications(focused)
+        let applicationBox = UncheckedCFBox(value: application)
+        let expectedPID = pid
+        axLookupQueue.async { [weak self] in
+            AXUIElementSetMessagingTimeout(applicationBox.value, 0.2)
+            guard let focused = Self.copyElement(applicationBox.value, kAXFocusedWindowAttribute as CFString) else { return }
+            AXUIElementSetMessagingTimeout(focused, 0.2)
+            let focusedBox = UncheckedCFBox(value: focused)
+            Task { @MainActor [weak self] in
+                guard let self, self.observedPID == expectedPID else { return }
+                self.registerWindowNotifications(focusedBox.value)
+            }
         }
     }
 
@@ -264,14 +273,6 @@ extension ActiveWindowMonitor {
         return unsafeDowncast(value, to: AXValue.self)
     }
 
-    private func copyValue(_ element: AXUIElement, _ attribute: CFString) -> CFTypeRef? {
-        Self.copyValue(element, attribute)
-    }
-
-    private func copyElement(_ element: AXUIElement, _ attribute: CFString) -> AXUIElement? {
-        Self.copyElement(element, attribute)
-    }
-
     func registerWindowNotifications(_ window: AXUIElement) {
         guard let observer, let registration = axRegistration else { return }
         if let observedWindow,
@@ -310,25 +311,33 @@ extension ActiveWindowMonitor {
         let isMetadata = notification == kAXValueChangedNotification as CFString || notification == kAXTitleChangedNotification as CFString
         let invalidates = !isMetadata
         if notification == kAXValueChangedNotification as CFString {
-            var role: CFTypeRef?
-            AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
-            if (role as? String) == "AXImage" {
-                let source = NotificationAXElement(value: element)
-                Task { @MainActor [weak monitor] in
-                    guard let monitor else { return }
-                    guard let owner = monitor.copyElement(source.value, kAXWindowAttribute as CFString),
-                          let current = monitor.observedWindow, CFEqual(owner, current) else { return }
-                    let title = monitor.copyValue(source.value, kAXTitleAttribute as CFString) as? String
-                    let description = monitor.copyValue(source.value, kAXDescriptionAttribute as CFString) as? String
+            let source = NotificationAXElement(value: element)
+            monitor.axLookupQueue.async { [weak monitor] in
+                AXUIElementSetMessagingTimeout(source.value, 0.2)
+                let role = ActiveWindowMonitor.copyValue(source.value, kAXRoleAttribute as CFString) as? String
+                if role == "AXImage" {
+                    let owner = ActiveWindowMonitor.copyElement(source.value, kAXWindowAttribute as CFString).map(UncheckedCFBox.init)
+                    let title = ActiveWindowMonitor.copyValue(source.value, kAXTitleAttribute as CFString) as? String
+                    let description = ActiveWindowMonitor.copyValue(source.value, kAXDescriptionAttribute as CFString) as? String
                     let label = [title, description].compactMap { $0 }.map { String($0.prefix(512)) }.joined(separator: "\n")
                     let key = CFHash(source.value)
-                    if monitor.imageNotificationLabels[key] == label { return }
-                    if monitor.imageNotificationLabels.count >= 128 { monitor.imageNotificationLabels.removeAll(keepingCapacity: true) }
-                    monitor.imageNotificationLabels[key] = label
-                    monitor.scheduleAXRefresh(invalidatesOverlay: false)
+                    Task { @MainActor [weak monitor] in
+                        guard let monitor,
+                              let owner = owner?.value,
+                              let current = monitor.observedWindow,
+                              CFEqual(owner, current) else { return }
+                        if monitor.imageNotificationLabels[key] == label { return }
+                        if monitor.imageNotificationLabels.count >= 128 { monitor.imageNotificationLabels.removeAll(keepingCapacity: true) }
+                        monitor.imageNotificationLabels[key] = label
+                        monitor.scheduleAXRefresh(invalidatesOverlay: false)
+                    }
+                } else {
+                    Task { @MainActor [weak monitor] in
+                        monitor?.scheduleAXRefresh(invalidatesOverlay: false)
+                    }
                 }
-                return
             }
+            return
         }
         Task { @MainActor [weak monitor] in
             monitor?.scheduleAXRefresh(invalidatesOverlay: invalidates)

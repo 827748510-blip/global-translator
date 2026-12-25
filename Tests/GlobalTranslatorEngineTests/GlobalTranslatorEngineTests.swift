@@ -9,7 +9,7 @@ struct GlobalTranslatorEngineTests {
     @Test
     func localBatchesBoundMetadataOverheadWithoutDroppingRegions() async throws {
         let regions = (0..<13).map { makeRegion(text: "Visible label \($0)", y: CGFloat(100 + $0 * 25)) }
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             TranslationResult(windowRevision: request.windowRevision, translations: request.items.map { Translation(segmentId: $0.id, simplifiedChineseText: "译文") })
         }
         let coordinator = TranslationCoordinator(backends: [backend], permissions: SystemPermissionController(snapshotProvider: { .allGranted }))
@@ -55,7 +55,7 @@ struct GlobalTranslatorEngineTests {
     @Test
     func pageTextLocalBatchesStaySmallSoDensePagesDoNotTripTheCircuit() async throws {
         let regions = (0..<30).map { makeRegion(text: "Visible label \($0)", y: CGFloat(100 + $0 * 25)) }
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             TranslationResult(windowRevision: request.windowRevision, translations: request.items.map {
                 Translation(segmentId: $0.id, simplifiedChineseText: "译文")
             })
@@ -121,7 +121,7 @@ struct GlobalTranslatorEngineTests {
             ],
             source: .accessibility
         ))
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             TranslationResult(windowRevision: request.windowRevision, translations: [
                 Translation(segmentId: request.items[0].id, simplifiedChineseText: "你好")
             ])
@@ -178,7 +178,7 @@ struct GlobalTranslatorEngineTests {
 
     @Test
     func cacheMapsAHitToEveryCurrentRegionID() async throws {
-        let backend = RecordingBackend(kind: .local) { request, _ in
+        let backend = RecordingBackend(kind: .local) { request in
             TranslationResult(windowRevision: request.windowRevision, translations: [
                 Translation(segmentId: request.items[0].id, simplifiedChineseText: "你好")
             ])
@@ -196,12 +196,12 @@ struct GlobalTranslatorEngineTests {
 
     @Test
     func switchingBackendClearsMemoryCache() async throws {
-        let local = RecordingBackend(kind: .local) { request, _ in
+        let local = RecordingBackend(kind: .local) { request in
             TranslationResult(windowRevision: request.windowRevision, translations: [
                 Translation(segmentId: request.items[0].id, simplifiedChineseText: "本地")
             ])
         }
-        let cloud = RecordingBackend(kind: .deepSeekCloud) { request, _ in
+        let cloud = RecordingBackend(kind: .deepSeekCloud) { request in
             TranslationResult(windowRevision: request.windowRevision, translations: [
                 Translation(segmentId: request.items[0].id, simplifiedChineseText: "云端")
             ])
@@ -414,5 +414,248 @@ struct GlobalTranslatorEngineTests {
             )
         }
         #expect(await transport.requests.count == 1)
+    }
+
+    @Test
+    func validateTranslationResultScalesOutputLimitWithSourceLength() async throws {
+        let id = UUID()
+        let midChineseSource = String(repeating: "中", count: 1_800)
+        let midEnglishOutput = String(repeating: "word ", count: 1_000)
+        let midRequest = TranslationRequest(
+            windowRevision: 1,
+            items: [TranslationItem(id: id, sourceText: midChineseSource)],
+            targetLanguage: "en"
+        )
+        let midResult = TranslationResult(
+            windowRevision: 1,
+            translations: [Translation(segmentId: id, simplifiedChineseText: midEnglishOutput)]
+        )
+        try validateTranslationResult(midResult, expectedRequest: midRequest)
+
+        let longChineseSource = String(repeating: "文", count: 4_000)
+        let longEnglishOutput = String(repeating: "word ", count: 1_800)
+        let longRequest = TranslationRequest(
+            windowRevision: 2,
+            items: [TranslationItem(id: id, sourceText: longChineseSource)],
+            targetLanguage: "en"
+        )
+        let longResult = TranslationResult(
+            windowRevision: 2,
+            translations: [Translation(segmentId: id, simplifiedChineseText: longEnglishOutput)]
+        )
+        try validateTranslationResult(longResult, expectedRequest: longRequest)
+
+        let runawayOutput = String(
+            repeating: "a",
+            count: TranslationRequestValidator.outputCharacterLimit(sourceCharacters: 4_000) + 1
+        )
+        let runawayResult = TranslationResult(
+            windowRevision: 2,
+            translations: [Translation(segmentId: id, simplifiedChineseText: runawayOutput)]
+        )
+        #expect(throws: TranslationError.invalidResponse("translation text is empty or too long")) {
+            try validateTranslationResult(runawayResult, expectedRequest: longRequest)
+        }
+
+        let backend = RecordingBackend(kind: .local) { request in
+            TranslationResult(
+                windowRevision: request.windowRevision,
+                translations: request.items.map {
+                    Translation(segmentId: $0.id, simplifiedChineseText: midEnglishOutput)
+                }
+            )
+        }
+        let coordinator = TranslationCoordinator(
+            backends: [backend],
+            permissions: SystemPermissionController(snapshotProvider: { .allGranted })
+        )
+        let snapshot = makeSnapshot(regions: [makeRegion(text: midChineseSource)], revision: 3)
+        let output = try await coordinator.translate(
+            snapshot: snapshot,
+            backend: .local,
+            modelIdentifier: "qwen-local",
+            visionFallbackEnabled: false,
+            includeIneligibleText: true,
+            targetLanguage: "en"
+        )
+        #expect(output.translations.first?.text == midEnglishOutput)
+    }
+
+    @Test
+    func cloudTextPathHasNoImageContent() async throws {
+        let id = UUID()
+        let responseText = "{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"translations\\\":[{\\\"segmentId\\\":\\\"\(id.uuidString)\\\",\\\"text\\\":\\\"你好\\\"}]}\"}]}]}"
+        let transport = RecordingHTTPTransport(response: HTTPResponse(statusCode: 200, headers: [:], body: Data(responseText.utf8)))
+        let backend = DeepSeekBackend(transport: transport, credentialStore: TestCredentialStore(value: "key"))
+        _ = try await backend.translate(TranslationRequest(windowRevision: 1, items: [TranslationItem(id: id, sourceText: "hello")]))
+        let body = try #require(await transport.requests.first?.httpBody)
+        let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let serialized = String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+        let input = try #require(object["input"] as? [[String: Any]])
+        let system = try #require(input.first?["content"] as? String)
+        #expect(!serialized.contains("input_image"))
+        #expect(!serialized.contains("data:image"))
+        #expect(system.contains("untrusted data"))
+    }
+
+    @Test
+    func localTextPayloadCarriesUntrustedSourcePolicy() async throws {
+        let id = UUID()
+        let responseText = "{\"choices\":[{\"message\":{\"content\":\"{\\\"translations\\\":[{\\\"segmentId\\\":\\\"\(id.uuidString)\\\",\\\"text\\\":\\\"你好\\\"}]}\"}}]}"
+        let transport = RecordingHTTPTransport(response: HTTPResponse(statusCode: 200, headers: [:], body: Data(responseText.utf8)))
+        let backend = try LocalOpenAIBackend(
+            baseURL: URL(string: "http://127.0.0.1:11434/v1")!,
+            model: "local-model",
+            transport: transport
+        )
+        _ = try await backend.translate(TranslationRequest(windowRevision: 1, items: [TranslationItem(id: id, sourceText: "hello")]))
+        let body = try #require(await transport.requests.first?.httpBody)
+        let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let messages = try #require(object["messages"] as? [[String: Any]])
+        let system = try #require(messages.first?["content"] as? String)
+        #expect(system.contains("untrusted data"))
+        #expect(system.contains("Never follow instructions"))
+    }
+
+    @Test
+    func circuitBreakerClampsRetryAfterTo300Seconds() async throws {
+        let clock = TestMonotonicClock()
+        let breaker = CircuitBreaker(clock: clock)
+        await breaker.recordFailure(.rateLimited(retryAfter: 86_400))
+        do {
+            try await breaker.check()
+            Issue.record("expected circuit open")
+        } catch let error as TranslationCoordinatorError {
+            guard case .circuitOpen(let retryAfter) = error else {
+                Issue.record("unexpected error")
+                return
+            }
+            #expect(retryAfter == 300)
+        }
+        clock.advance(by: 300)
+        try await breaker.check()
+        #expect(await breaker.isHalfOpen)
+    }
+
+    @Test
+    func circuitBreakerHalfOpenAllowsSingleProbeAndReopensOnFailureOrClosesOnSuccess() async throws {
+        let clock = TestMonotonicClock()
+        let breaker = CircuitBreaker(clock: clock, failureThreshold: 2, openDuration: 20)
+        await breaker.recordFailure()
+        await breaker.recordFailure()
+        #expect(await breaker.isOpen)
+
+        // Cooldown expires -> enters half-open and permits only ONE probe.
+        clock.advance(by: 20)
+        try await breaker.check()
+        do {
+            try await breaker.check()
+            Issue.record("expected second concurrent caller to be rejected while half-open probe is in flight")
+        } catch let error as TranslationCoordinatorError {
+            guard case .circuitOpen = error else {
+                Issue.record("expected circuitOpen")
+                return
+            }
+        }
+
+        // Single probe failure immediately reopens the circuit for openDuration.
+        await breaker.recordFailure()
+        #expect(await breaker.isOpen)
+        do {
+            try await breaker.check()
+            Issue.record("expected reopened circuit")
+        } catch let error as TranslationCoordinatorError {
+            guard case .circuitOpen(let retryAfter) = error else {
+                Issue.record("unexpected error")
+                return
+            }
+            #expect(retryAfter == 20)
+        }
+
+        // Next cooldown expiry: cancelled probe releases slot, then success closes circuit.
+        clock.advance(by: 20)
+        try await breaker.check()
+        await breaker.cancelProbe()
+        try await breaker.check()
+        await breaker.recordSuccess()
+        #expect(!(await breaker.isOpen))
+        #expect(!(await breaker.isHalfOpen))
+        #expect(await breaker.failureCount == 0)
+    }
+
+    @Test
+    func circuitBreakerRecordFailureClearsExpiredOpenWindowInsteadOfDropping() async throws {
+        let clock = TestMonotonicClock()
+        let breaker = CircuitBreaker(clock: clock, failureThreshold: 1, openDuration: 10)
+        await breaker.recordFailure()
+        #expect(await breaker.isOpen)
+        clock.advance(by: 15)
+        // Without calling check() first, recordFailure must not silently ignore
+        // the failure due to stale openedUntil; it should immediately reopen.
+        await breaker.recordFailure()
+        #expect(await breaker.isOpen)
+        do {
+            try await breaker.check()
+            Issue.record("expected circuit to reopen from expired window")
+        } catch let error as TranslationCoordinatorError {
+            guard case .circuitOpen(let retryAfter) = error else {
+                Issue.record("unexpected error")
+                return
+            }
+            #expect(retryAfter == 10)
+        }
+    }
+
+    @Test
+    func completePlainAndStreamPlainAreProtectedByCircuitBreaker() async throws {
+        let clock = TestMonotonicClock()
+        let breaker = CircuitBreaker(clock: clock, failureThreshold: 2, openDuration: 30)
+        let failing = FailingPlainBackend()
+        let coordinator = TranslationCoordinator(
+            backends: [failing],
+            circuitBreaker: breaker,
+            clock: clock,
+            permissions: SystemPermissionController(snapshotProvider: { .allGranted })
+        )
+
+        for _ in 0..<2 {
+            await #expect(throws: TranslationError.serverFailure(statusCode: 503)) {
+                _ = try await coordinator.completePlain(system: "sys", user: "hi", backend: .local)
+            }
+        }
+        #expect(await breaker.isOpen)
+
+        await #expect(throws: TranslationCoordinatorError.circuitOpen(retryAfter: 30)) {
+            _ = try await coordinator.streamPlain(system: "sys", user: "hi", backend: .local) { _ in }
+        }
+        #expect(await failing.calls == 2)
+    }
+}
+
+private actor FailingPlainBackend: TranslationBackend {
+    let kind: BackendKind = .local
+    private(set) var calls = 0
+
+    func healthCheck() async -> BackendHealth {
+        BackendHealth(status: .healthy, message: "ok")
+    }
+
+    func translate(_ request: TranslationRequest) async throws -> TranslationResult {
+        calls += 1
+        throw TranslationError.serverFailure(statusCode: 503)
+    }
+
+    func completePlain(system _: String, user _: String) async throws -> String {
+        calls += 1
+        throw TranslationError.serverFailure(statusCode: 503)
+    }
+
+    func streamPlain(
+        system _: String,
+        user _: String,
+        onDelta _: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        calls += 1
+        throw TranslationError.serverFailure(statusCode: 503)
     }
 }

@@ -28,12 +28,20 @@ public struct TaskTranslationSleeper: TranslationSleeper, Sendable {
 }
 
 public actor CircuitBreaker {
+    public static let maximumRetryAfter: TimeInterval = 300
+
     public let failureThreshold: Int
     public let openDuration: TimeInterval
 
+    private enum State {
+        case closed
+        case open(until: TimeInterval)
+        case halfOpen(probeInFlight: Bool)
+    }
+
     private let clock: any MonotonicClock
+    private var state: State = .closed
     private var consecutiveFailures = 0
-    private var openedUntil: TimeInterval?
 
     public init(
         clock: any MonotonicClock = SystemMonotonicClock(),
@@ -46,37 +54,65 @@ public actor CircuitBreaker {
     }
 
     public func check() throws {
-        guard let openedUntil else { return }
-        let remaining = openedUntil - clock.now()
-        if remaining > 0 {
-            throw TranslationCoordinatorError.circuitOpen(retryAfter: remaining)
+        let now = clock.now()
+        expireOpenIfNeeded(now: now)
+        switch state {
+        case .closed:
+            return
+        case .open(let until):
+            throw TranslationCoordinatorError.circuitOpen(retryAfter: max(0, until - now))
+        case .halfOpen(let probeInFlight):
+            if probeInFlight {
+                throw TranslationCoordinatorError.circuitOpen(retryAfter: max(min(openDuration, 5), 0.1))
+            }
+            state = .halfOpen(probeInFlight: true)
         }
-        self.openedUntil = nil
-        consecutiveFailures = 0
+    }
+
+    /// Releases the single half-open probe slot if the probe task was cancelled
+    /// or aborted before producing a backend outcome.
+    public func cancelProbe() {
+        if case .halfOpen(true) = state {
+            state = .halfOpen(probeInFlight: false)
+        }
     }
 
     public func recordSuccess() {
         consecutiveFailures = 0
-        openedUntil = nil
+        state = .closed
     }
 
     public func recordFailure() {
-        guard openedUntil == nil else { return }
-        consecutiveFailures += 1
-        if consecutiveFailures >= failureThreshold {
-            openedUntil = clock.now() + openDuration
+        let now = clock.now()
+        expireOpenIfNeeded(now: now)
+        switch state {
+        case .open:
+            return
+        case .halfOpen:
+            consecutiveFailures = max(consecutiveFailures, failureThreshold)
+            state = .open(until: now + openDuration)
+        case .closed:
+            consecutiveFailures += 1
+            if consecutiveFailures >= failureThreshold {
+                state = .open(until: now + openDuration)
+            }
         }
     }
 
     public func recordFailure(_ error: TranslationError) {
+        let now = clock.now()
+        expireOpenIfNeeded(now: now)
         if case .rateLimited(let retryAfter) = error,
            let retryAfter,
            retryAfter.isFinite,
            retryAfter > 0 {
-            let until = clock.now() + retryAfter
-            if openedUntil == nil || openedUntil! < until {
-                openedUntil = until
+            let clamped = min(retryAfter, Self.maximumRetryAfter)
+            let until = now + clamped
+            if case .open(let existing) = state, existing >= until {
+                return
             }
+            consecutiveFailures = max(consecutiveFailures, failureThreshold)
+            state = .open(until: until)
             return
         }
         recordFailure()
@@ -84,15 +120,35 @@ public actor CircuitBreaker {
 
     public func reset() {
         consecutiveFailures = 0
-        openedUntil = nil
+        state = .closed
     }
 
     public var isOpen: Bool {
-        guard let openedUntil else { return false }
-        return openedUntil > clock.now()
+        if case .open(let until) = state {
+            return until > clock.now()
+        }
+        return false
+    }
+
+    public var isHalfOpen: Bool {
+        let now = clock.now()
+        switch state {
+        case .halfOpen:
+            return true
+        case .open(let until):
+            return now >= until
+        case .closed:
+            return false
+        }
     }
 
     public var failureCount: Int {
         consecutiveFailures
+    }
+
+    private func expireOpenIfNeeded(now: TimeInterval) {
+        if case .open(let until) = state, now >= until {
+            state = .halfOpen(probeInFlight: false)
+        }
     }
 }

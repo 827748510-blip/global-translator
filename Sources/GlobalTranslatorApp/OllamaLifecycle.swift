@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import GlobalTranslatorCore
 import os
 
 /// Result of a backend-switch lifecycle action. Reasons are fixed tokens, not
@@ -66,9 +67,81 @@ public protocol OllamaCommandRunning: Sendable {
 }
 
 /// Executes an absolute executable directly, never through a shell. Runs on a
-/// detached thread because `Process.waitUntilExit()` must not block the main
-/// actor that owns the settings UI.
+/// dedicated `DispatchQueue` (never blocking the Swift cooperative thread pool)
+/// with task-cancellation propagation and bounded output capture.
 public struct SystemOllamaCommandRunner: OllamaCommandRunning {
+    static let maximumOutputBytes = 256 * 1024
+
+    private static let runnerQueue = DispatchQueue(
+        label: "GlobalTranslator.ollamaCommandRunner",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    private final class CancellationState: @unchecked Sendable {
+        struct Storage: @unchecked Sendable {
+            var process: Process?
+            var cancelled = false
+            var terminated = false
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: Storage())
+        private let semaphore = DispatchSemaphore(value: 0)
+
+        func attach(_ process: Process) -> Bool {
+            state.withLock { current in
+                if current.cancelled { return false }
+                current.process = process
+                return true
+            }
+        }
+
+        func cancel() {
+            let proc = state.withLock { current -> Process? in
+                current.cancelled = true
+                return current.process
+            }
+            if let proc, proc.isRunning {
+                proc.terminate()
+            }
+            semaphore.signal()
+        }
+
+        func signalTermination() {
+            state.withLock { $0.terminated = true }
+            semaphore.signal()
+        }
+
+        func wait(timeout: TimeInterval) -> Bool {
+            if state.withLock({ $0.cancelled || $0.terminated }) {
+                return false
+            }
+            let result = semaphore.wait(timeout: .now() + max(timeout, 0.05))
+            if state.withLock({ $0.terminated || $0.cancelled }) {
+                return false
+            }
+            return result == .timedOut
+        }
+
+        func waitForTermination(timeout: TimeInterval) -> Bool {
+            if state.withLock({ $0.terminated }) { return true }
+            let deadline = Date().addingTimeInterval(max(timeout, 0.05))
+            while Date() < deadline {
+                if state.withLock({ $0.terminated }) { return true }
+                _ = semaphore.wait(timeout: .now() + 0.02)
+            }
+            return state.withLock { $0.terminated }
+        }
+
+        var isCancelled: Bool {
+            state.withLock { $0.cancelled }
+        }
+
+        func detach() {
+            state.withLock { $0.process = nil }
+        }
+    }
+
     public init() {}
 
     public func run(
@@ -76,33 +149,90 @@ public struct SystemOllamaCommandRunner: OllamaCommandRunning {
         arguments: [String],
         timeout: TimeInterval
     ) async throws -> OllamaCommandResult {
-        try await Task.detached(priority: .utility) {
-            try Self.runBlocking(
-                executable: executable,
-                arguments: arguments,
-                timeout: timeout
-            )
-        }.value
+        try Task.checkCancellation()
+        let cancelState = CancellationState()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                Self.runnerQueue.async {
+                    do {
+                        let result = try Self.runBlocking(
+                            executable: executable,
+                            arguments: arguments,
+                            timeout: timeout,
+                            cancelState: cancelState
+                        )
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelState.cancel()
+        }
     }
 
-    /// Synchronous on purpose: it is invoked from a detached thread, where a
-    /// blocking wait is appropriate. `Thread.sleep` is rejected in async code.
+    static func sanitizedEnvironment(
+        source: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var env: [String: String] = [
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "HOMEBREW_NO_AUTO_UPDATE": "1",
+            "HOMEBREW_NO_ANALYTICS": "1",
+            "HOMEBREW_NO_INSTALL_CLEANUP": "1"
+        ]
+        for key in ["PATH", "HOME", "USER", "TMPDIR", "LANG"] {
+            if let value = source[key], !value.isEmpty {
+                env[key] = value
+            }
+        }
+        return env
+    }
+
+    /// Synchronous on purpose: invoked on `runnerQueue`, off the Swift
+    /// cooperative thread pool.
     private nonisolated static func runBlocking(
         executable: URL,
         arguments: [String],
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        cancelState: CancellationState
     ) throws -> OllamaCommandResult {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = executable
         process.arguments = arguments
-        var environment = ProcessInfo.processInfo.environment
-        environment["HOMEBREW_NO_AUTO_UPDATE"] = "1"
-        environment["HOMEBREW_NO_ANALYTICS"] = "1"
-        environment["HOMEBREW_NO_INSTALL_CLEANUP"] = "1"
-        process.environment = environment
+        process.environment = sanitizedEnvironment()
         process.standardOutput = pipe
         process.standardError = pipe
+        process.standardInput = FileHandle.nullDevice
+
+        let buffer = OSAllocatedUnfairLock(initialState: Data())
+        let readHandle = pipe.fileHandleForReading
+        let limit = maximumOutputBytes
+        readHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            buffer.withLock { data in
+                guard data.count < limit else { return }
+                data.append(chunk.prefix(limit - data.count))
+            }
+        }
+        process.terminationHandler = { _ in
+            cancelState.signalTermination()
+        }
+        defer {
+            process.terminationHandler = nil
+            readHandle.readabilityHandler = nil
+            cancelState.detach()
+        }
+
+        guard cancelState.attach(process) else {
+            throw CancellationError()
+        }
 
         do {
             try process.run()
@@ -110,37 +240,34 @@ public struct SystemOllamaCommandRunner: OllamaCommandRunning {
             throw OllamaCommandError.launchFailed
         }
 
-        let buffer = OSAllocatedUnfairLock(initialState: Data())
-        let readHandle = pipe.fileHandleForReading
-        readHandle.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty else {
-                handle.readabilityHandler = nil
-                return
+        let timedOut = cancelState.wait(timeout: timeout)
+        if timedOut || cancelState.isCancelled || process.isRunning {
+            if process.isRunning {
+                process.terminate()
+                let grace: TimeInterval = cancelState.isCancelled ? 0.4 : 1.0
+                if !cancelState.waitForTermination(timeout: grace) && process.isRunning {
+                    let pid = process.processIdentifier
+                    if pid > 0 {
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
+                    _ = cancelState.waitForTermination(timeout: 0.5)
+                }
             }
-            buffer.withLock { $0.append(chunk) }
+            // Skip blocking `readToEnd()` on timeout or cancellation so an
+            // inherited grandchild FD cannot wedge this worker thread.
+            readHandle.readabilityHandler = nil
+            throw cancelState.isCancelled ? CancellationError() : OllamaCommandError.timedOut
         }
 
-        let semaphore = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in
-            semaphore.signal()
-        }
-        let timeoutInterval = max(timeout, 1)
-        let timedOut = semaphore.wait(timeout: .now() + timeoutInterval) == .timedOut
-        if timedOut {
-            process.terminate()
-            if semaphore.wait(timeout: .now() + 1.0) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                _ = semaphore.wait(timeout: .now() + 0.5)
-            }
-        }
         readHandle.readabilityHandler = nil
         let remaining = (try? readHandle.readToEnd()) ?? Data()
         if !remaining.isEmpty {
-            buffer.withLock { $0.append(remaining) }
+            buffer.withLock { data in
+                guard data.count < limit else { return }
+                data.append(remaining.prefix(limit - data.count))
+            }
         }
         let data = buffer.withLock { $0 }
-        if timedOut { throw OllamaCommandError.timedOut }
         return OllamaCommandResult(
             exitCode: process.terminationStatus,
             output: String(decoding: data, as: UTF8.self)
@@ -153,6 +280,11 @@ public typealias OllamaReadinessProbe = @Sendable (URL) async -> Bool
 /// Serializes `brew services` mutations so a fast cloud↔local toggle cannot
 /// interleave stop/start commands. Only a Homebrew service is managed.
 public actor HomebrewOllamaLifecycle: OllamaLifecycleControlling {
+    private static let defaultReadinessSession: URLSession = LoopbackURLSessionFactory.makeSession(
+        requestTimeout: 1,
+        resourceTimeout: 2
+    )
+
     private let brewURL: URL?
     private let runner: any OllamaCommandRunning
     private let commandTimeout: TimeInterval
@@ -162,21 +294,23 @@ public actor HomebrewOllamaLifecycle: OllamaLifecycleControlling {
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
+    public static func defaultReadinessProbe(_ url: URL) async -> Bool {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 1
+        guard let (_, response) = try? await defaultReadinessSession.data(for: request),
+              let http = response as? HTTPURLResponse else {
+            return false
+        }
+        return (200..<300).contains(http.statusCode)
+    }
+
     public init(
         brewURL: URL? = HomebrewOllamaLifecycle.discoverBrew(),
         runner: any OllamaCommandRunning = SystemOllamaCommandRunner(),
         commandTimeout: TimeInterval = 75,
         waitTimeout: TimeInterval = 15,
         statusPollInterval: Duration = .seconds(1),
-        readinessProbe: @escaping OllamaReadinessProbe = { url in
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 1
-            guard let (_, response) = try? await URLSession.shared.data(for: request),
-                  let http = response as? HTTPURLResponse else {
-                return false
-            }
-            return (200..<300).contains(http.statusCode)
-        }
+        readinessProbe: @escaping OllamaReadinessProbe = HomebrewOllamaLifecycle.defaultReadinessProbe
     ) {
         self.brewURL = brewURL
         self.runner = runner
@@ -187,13 +321,17 @@ public actor HomebrewOllamaLifecycle: OllamaLifecycleControlling {
     }
 
     /// Homebrew may live under either Apple Silicon or Intel prefixes.
-    public static func discoverBrew() -> URL? {
-        let candidates = [
-            "/opt/homebrew/bin/brew",
-            "/usr/local/bin/brew"
-        ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
+    /// Validates owner (current user or root), non-group/world-writable,
+    /// non-symlink, and trusted ancestor chain before returning a candidate.
+    public static func discoverBrew(
+        candidates: [String] = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+    ) -> URL? {
+        for path in candidates {
+            let url = URL(fileURLWithPath: path)
+            if FileManager.default.isExecutableFile(atPath: path),
+               WhisperCppLocator.isTrustedLocalFile(url, requireExecutable: true, allowSymlink: false) {
+                return url
+            }
         }
         return nil
     }

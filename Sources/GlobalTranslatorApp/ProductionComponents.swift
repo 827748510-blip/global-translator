@@ -63,6 +63,9 @@ extension ApplicationControllerComponents {
             screenshotPopoverFactory: {
                 SelectionTranslatePanelController(clipboardCoordinator: clipboardCoordinator)
             },
+            screenshotTranslatedImagePresenterFactory: {
+                ScreenshotTranslatedImagePanelController()
+            },
             coordinatorFactory: { backends, eventSink in
                 TranslationCoordinator(backends: backends, eventSink: eventSink)
             },

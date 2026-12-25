@@ -44,8 +44,17 @@ public final class AccessibilityTextCollector: AccessibilityCollecting, @uncheck
     }
 
     public func collectResult(from descriptor: ActiveWindowDescriptor) async -> AccessibilityCollectionResult {
+        let resolvedPrimaryDisplayFrame: CGRect?
+        if let primaryDisplayFrame {
+            resolvedPrimaryDisplayFrame = primaryDisplayFrame
+        } else {
+            resolvedPrimaryDisplayFrame = await MainActor.run { NSScreen.screens.first?.frame }
+        }
         do {
-            let regions = try collectThrowing(from: descriptor)
+            let regions = try collectThrowing(
+                from: descriptor,
+                resolvedPrimaryDisplayFrame: resolvedPrimaryDisplayFrame
+            )
             return regions.isEmpty ? .empty : .regions(regions)
         } catch let error as CaptureError {
             return .unavailable(error)
@@ -55,10 +64,26 @@ public final class AccessibilityTextCollector: AccessibilityCollecting, @uncheck
     }
 
     public func collect(from descriptor: ActiveWindowDescriptor) -> [TextRegion] {
-        (try? collectThrowing(from: descriptor)) ?? []
+        let resolvedPrimaryDisplayFrame: CGRect?
+        if let primaryDisplayFrame {
+            resolvedPrimaryDisplayFrame = primaryDisplayFrame
+        } else if Thread.isMainThread {
+            resolvedPrimaryDisplayFrame = MainActor.assumeIsolated { NSScreen.screens.first?.frame }
+        } else {
+            resolvedPrimaryDisplayFrame = DispatchQueue.main.sync {
+                MainActor.assumeIsolated { NSScreen.screens.first?.frame }
+            }
+        }
+        return (try? collectThrowing(
+            from: descriptor,
+            resolvedPrimaryDisplayFrame: resolvedPrimaryDisplayFrame
+        )) ?? []
     }
 
-    private func collectThrowing(from descriptor: ActiveWindowDescriptor) throws -> [TextRegion] {
+    private func collectThrowing(
+        from descriptor: ActiveWindowDescriptor,
+        resolvedPrimaryDisplayFrame: CGRect?
+    ) throws -> [TextRegion] {
         guard descriptor.frame.width > 0, descriptor.frame.height > 0 else {
             throw CaptureError.invalidWindow
         }
@@ -67,7 +92,6 @@ public final class AccessibilityTextCollector: AccessibilityCollecting, @uncheck
             throw CaptureError.excludedApplication(descriptor.bundleIdentifier)
         }
         guard let root = try reader.readRoot(for: descriptor) else { return [] }
-        let resolvedPrimaryDisplayFrame = primaryDisplayFrame ?? NSScreen.screens.first?.frame
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeout * 1_000_000_000)
         var pending: [(node: AccessibilityNode, inWebArea: Bool)] = [(root, false)]
         var regions: [TextRegion] = []

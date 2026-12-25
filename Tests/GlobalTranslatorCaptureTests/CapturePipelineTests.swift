@@ -482,26 +482,21 @@ struct CapturePipelineTests {
     }
 
     @Test
-    func cloudCropsAreAtMostEightAndNeverPersisted() throws {
-        let image = try #require(makeImage(width: 2_048, height: 1_024))
-        let regions = (0..<12).map { index in
-            TextRegion(
-                id: UUID(),
-                sourceText: "low-\(index)",
-                screenFrame: CGRect(x: CGFloat(index * 20), y: 20, width: 300, height: 80),
-                confidence: 0.2,
-                source: .visionOCR,
-                windowRevision: 1
-            )
+    func screenshotCaptureTimeoutFailsWhenCallbackNeverFiresAndHonorsCancellation() async {
+        await #expect(throws: CaptureError.captureFailed) {
+            let _: Int = try await ScreenshotCaptureTimeout.runWithTimeout(timeoutSeconds: 0.08) { _ in
+                // Intentionally never invoke completion handler.
+            }
         }
-        let crops = CloudCropPreparer().prepare(
-            image: image,
-            regions: regions,
-            windowFrame: CGRect(x: 0, y: 0, width: 2_048, height: 1_024)
-        )
 
-        #expect(crops.count == 8)
-        #expect(crops.allSatisfy { max($0.image.width, $0.image.height) <= 1_024 })
+        let task = Task {
+            let _: Int = try await ScreenshotCaptureTimeout.runWithTimeout(timeoutSeconds: 5.0) { _ in }
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        task.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
     }
 
     @Test

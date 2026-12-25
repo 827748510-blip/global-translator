@@ -97,11 +97,17 @@ public final class TranslationSession {
         self.visionFallbackEnabled = visionFallbackEnabled
         let coordinator = coordinatorFactory(backends, makeEventSink())
         self.coordinator = coordinator
-        // A dedicated backend instance (when provided) so overlay coalescing
-        // cannot cancel in-flight extension translations.
-        self.bridgeCoordinator = coordinatorFactory(bridgeBackends ?? backends, makeEventSink())
+        // Extension-bridge requests carry distinct chunks/tabs and must never
+        // pass through a preemptive coalescer that cancels other in-flight keys.
+        let resolvedBridgeBackends = (bridgeBackends ?? backends).map { candidate -> any TranslationBackend in
+            if let coalescing = candidate as? CoalescingTranslationBackend, coalescing.preemptsDifferentKeys {
+                return coalescing.underlyingBackend
+            }
+            return candidate
+        }
+        self.bridgeCoordinator = coordinatorFactory(resolvedBridgeBackends, makeEventSink())
         self.selectionCoordinator = coordinatorFactory(
-            selectionBackends ?? bridgeBackends ?? backends,
+            selectionBackends ?? resolvedBridgeBackends,
             makeEventSink()
         )
         let outputHandler: @MainActor @Sendable (EngineOutput) -> Void = { [weak self] output in
@@ -201,6 +207,7 @@ public final class TranslationSession {
         pageOrigin: String? = nil
     ) async throws -> ExtensionBridgeTranslation {
         guard isBridgeActive else { throw ExtensionBridgeError.translatorInactive }
+        try permissions.snapshot.validateCapture(source: .pageText)
         guard let coordinator = bridgeCoordinator else { throw ExtensionBridgeError.translatorUnavailable }
         let capped = Array(texts.prefix(400))
         await coordinator.selectBackend(kind: backend, modelIdentifier: model)
@@ -213,6 +220,7 @@ public final class TranslationSession {
             while index < capped.count {
                 try Task.checkCancellation()
                 guard isBridgeActive else { throw ExtensionBridgeError.translatorInactive }
+                try permissions.snapshot.validateCapture(source: .pageText)
                 let end = min(index + chunkSize, capped.count)
                 let slice = Array(capped[index..<end])
                 do {
@@ -227,12 +235,15 @@ public final class TranslationSession {
                     throw CancellationError()
                 } catch let error as ExtensionBridgeError {
                     throw error
-                } catch TranslationError.invalidResponse(let reason) where slice.count > 1 {
+                } catch let error as CaptureError {
+                    throw error
+                } catch TranslationError.invalidResponse where slice.count > 1 {
                     // A single malformed item in a 3-item local batch should not
                     // fail its healthy siblings or loop retries across the batch.
                     for (offset, item) in slice.enumerated() {
                         try Task.checkCancellation()
                         guard isBridgeActive else { throw ExtensionBridgeError.translatorInactive }
+                        try permissions.snapshot.validateCapture(source: .pageText)
                         do {
                             let single = try await translateBridgeSlice(
                                 [item],
@@ -245,14 +256,19 @@ public final class TranslationSession {
                             throw CancellationError()
                         } catch let error as ExtensionBridgeError {
                             throw error
+                        } catch let error as CaptureError {
+                            throw error
                         } catch {
-                            logger.event("bridge_item_failed", fields: ["reason": String(describing: error), "batch_reason": reason])
+                            logger.event("bridge_item_failed", fields: [
+                                "reason": Self.sanitizedLogReason(for: error),
+                                "batch_reason": "invalid_response"
+                            ])
                             results.append(nil)
                             retryIndexes.append(index + offset)
                         }
                     }
                 } catch {
-                    logger.event("bridge_item_failed", fields: ["reason": String(describing: error)])
+                    logger.event("bridge_item_failed", fields: ["reason": Self.sanitizedLogReason(for: error)])
                     for offset in 0..<slice.count {
                         results.append(nil)
                         retryIndexes.append(index + offset)
@@ -275,12 +291,14 @@ public final class TranslationSession {
             throw CancellationError()
         } catch let error as ExtensionBridgeError {
             throw error
+        } catch let error as CaptureError {
+            throw error
         } catch {
             // Invalid model JSON used to 500 the whole /translate call, so
             // video cues stayed on `wait` with an empty overlay. Return retry
             // indexes like the local path; the extension can wait, then show
             // 翻译服务不可用 without stopping playback.
-            logger.event("bridge_item_failed", fields: ["reason": String(describing: error)])
+            logger.event("bridge_item_failed", fields: ["reason": Self.sanitizedLogReason(for: error)])
             return ExtensionBridgeTranslation(
                 translations: Array(repeating: nil, count: capped.count),
                 retryIndexes: Array(capped.indices)
@@ -294,12 +312,20 @@ public final class TranslationSession {
         pageOrigin: String?,
         coordinator: any TranslationCoordinating
     ) async throws -> [String?] {
-        let regions = texts.map { text in
-            TextRegion(id: UUID(), sourceText: text, screenFrame: .zero,
-                       confidence: 1, source: .accessibility, windowRevision: 0)
-        }
-        let eligible = regions.filter { TextFilter.shouldTranslate($0.sourceText, sourceLanguage: sourceLanguage) && $0.sourceText.count <= 4_000 }
-        let eligibleIDs = Set(eligible.map(\.id))
+        try permissions.snapshot.validateCapture(source: .pageText)
+        let (regions, eligible, eligibleIDs) = await Task.detached(priority: .userInitiated) {
+            let regions = texts.map { text in
+                TextRegion(id: UUID(), sourceText: text, screenFrame: .zero,
+                           confidence: 1, source: .accessibility, windowRevision: 0)
+            }
+            let eligible = regions.filter {
+                TextFilter.shouldTranslate($0.sourceText, sourceLanguage: sourceLanguage) && $0.sourceText.count <= 4_000
+            }
+            let eligibleIDs = Set(eligible.map(\.id))
+            return (regions, eligible, eligibleIDs)
+        }.value
+        try Task.checkCancellation()
+        try permissions.snapshot.validateCapture(source: .pageText)
         guard !eligible.isEmpty else { return texts.map { $0 as String? } }
         let descriptor = ActiveWindowDescriptor(
             pid: 0, bundleIdentifier: "extension.bridge", windowID: nil,
@@ -316,6 +342,7 @@ public final class TranslationSession {
             modelIdentifier: model,
             visionFallbackEnabled: visionFallbackEnabled
         )
+        try permissions.snapshot.validateCapture(source: .pageText)
         var translated: [UUID: String] = [:]
         translated.reserveCapacity(output.translations.count)
         for translation in output.translations where !translation.text.isEmpty {
@@ -573,7 +600,8 @@ public final class TranslationSession {
         permissions: any PermissionControlling,
         logger: any AppRuntimeLogger,
         revision: UInt64,
-        direction: SelectionTranslationDirection
+        direction: SelectionTranslationDirection,
+        allowPlainFallback: Bool = true
     ) async throws -> String {
         do {
             return try await structuredSelectionChunk(
@@ -590,6 +618,13 @@ public final class TranslationSession {
             guard Self.isRecoverableSelectionFailure(error) else {
                 throw Self.selectionError(from: error)
             }
+            guard allowPlainFallback else {
+                if Self.fallbackReason(for: error) == "copied_source",
+                   SelectionTranslateSupport.isProperNounPhrase(text) {
+                    throw SelectionTranslateError.noTranslationNeeded
+                }
+                throw SelectionTranslateError.emptyResult
+            }
             return try await plainSelectionFallback(
                 text,
                 coordinator: coordinator,
@@ -600,6 +635,9 @@ public final class TranslationSession {
                 direction: direction
             )
         } catch let error as SelectionTranslateError where error == .emptyResult {
+            guard allowPlainFallback else {
+                throw SelectionTranslateError.emptyResult
+            }
             return try await plainSelectionFallback(
                 text,
                 coordinator: coordinator,
@@ -779,29 +817,228 @@ public final class TranslationSession {
 
     /// Scene-based rewrite. Allows Simplified Chinese drafts (the
     /// already-Chinese skip is translate-only). Uses the selection coordinator's
-    /// `completePlain` so overlay/bridge JSON translation is not involved.
+    /// streaming plain completion with per-mode temperature, dynamic token
+    /// budgets, cache reuse, output cleaning, and explicit truncation flags.
     public func optimizePrompt(_ text: String) async throws -> String {
         try await optimizePrompt(text, mode: .communicationPolish)
     }
 
     public func optimizePrompt(_ text: String, mode: PromptOptimizeMode) async throws -> String {
+        let outcome = try await optimizePromptStreaming(text, mode: mode, bypassCache: false) { _ in }
+        return outcome.text
+    }
+
+    public func optimizePromptStreaming(
+        _ text: String,
+        mode: PromptOptimizeMode,
+        bypassCache: Bool,
+        onPartial: @escaping @MainActor @Sendable (String) -> Void
+    ) async throws -> SelectionOptimizeOutcome {
         try await TranslationPriorityContext.$current.withValue(.high) {
             try ensureSelectionCaptureAllowed()
-            guard let coordinator = selectionCoordinator else { throw SelectionTranslateError.translatorUnavailable }
+            guard let coordinator = selectionCoordinator else {
+                throw SelectionTranslateError.optimizeServiceUnavailable
+            }
+            let didTruncate = text.count > SelectionTranslateSupport.maxSourceCharacters
             let capped = SelectionTranslateSupport.cappedSource(text)
             guard TextFilter.shouldOfferPromptOptimization(capped) else {
-                throw SelectionTranslateError.emptyResult
+                throw SelectionTranslateError.optimizeEmptyResult
+            }
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            let activeBackend = backend
+            let activeModel = model
+            if !bypassCache, let live = coordinator as? TranslationCoordinator {
+                if let cached = await live.cachedPlainTranslation(
+                    source: capped,
+                    backend: activeBackend,
+                    model: activeModel,
+                    targetLanguage: mode.rawValue,
+                    cacheScope: "prompt_optimize_v2"
+                ) {
+                    let durationMS = max(0, Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000).rounded()))
+                    logger.event("selection_optimize_completed", fields: [
+                        "mode": mode.rawValue,
+                        "backend": activeBackend.rawValue,
+                        "duration_ms": String(durationMS),
+                        "source_chars": String(capped.count),
+                        "truncated": didTruncate ? "true" : "false",
+                        "cache_hit": "true"
+                    ])
+                    onPartial(cached)
+                    return SelectionOptimizeOutcome(text: cached, sourceWasTruncated: didTruncate)
+                }
+            }
+            await coordinator.selectBackend(kind: activeBackend, modelIdentifier: activeModel)
+            try ensureSelectionCaptureAllowed()
+            let maxTokens = mode.suggestedMaxTokens(
+                forSourceCharacters: capped.count,
+                isLocal: activeBackend == .local
+            )
+            let options = PlainCompletionOptions(
+                temperature: mode.generationTemperature,
+                maxTokens: maxTokens
+            )
+            let systemPrompt = PromptOptimizationInstructions.system(for: mode)
+            let userPrompt = PromptOptimizationInstructions.userContent(for: capped, mode: mode)
+            let accumulator = SelectionStreamAccumulator(prefix: "", onPartial: onPartial)
+            let raw = try await coordinator.streamPlain(
+                system: systemPrompt,
+                user: userPrompt,
+                backend: activeBackend,
+                options: options
+            ) { delta in
+                await accumulator.push(delta)
+            }
+            await accumulator.flush()
+            try Task.checkCancellation()
+            try ensureSelectionCaptureAllowed()
+            let cleaned = SelectionTranslateSupport.cleanPromptOptimization(raw, original: capped)
+            guard !cleaned.isEmpty else {
+                throw SelectionTranslateError.optimizeEmptyResult
+            }
+            if let live = coordinator as? TranslationCoordinator {
+                await live.storePlainTranslation(
+                    cleaned,
+                    source: capped,
+                    backend: activeBackend,
+                    model: activeModel,
+                    targetLanguage: mode.rawValue,
+                    cacheScope: "prompt_optimize_v2"
+                )
+            }
+            let durationMS = max(0, Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000).rounded()))
+            logger.event("selection_optimize_completed", fields: [
+                "mode": mode.rawValue,
+                "backend": activeBackend.rawValue,
+                "duration_ms": String(durationMS),
+                "source_chars": String(capped.count),
+                "truncated": didTruncate ? "true" : "false",
+                "cache_hit": "false"
+            ])
+            return SelectionOptimizeOutcome(text: cleaned, sourceWasTruncated: didTruncate)
+        }
+    }
+
+    /// Batch translation for screenshot in-place text replacement. Uses
+    /// `bundleIdentifier: "screenshot.blocks"` so `TranslationCoordinator`
+    /// keeps brand/UI terms that echo verbatim instead of failing the batch.
+    public func translateBlocks(
+        _ texts: [String],
+        direction: SelectionTranslationDirection
+    ) async throws -> [String] {
+        guard !texts.isEmpty else { return [] }
+        return try await TranslationPriorityContext.$current.withValue(.high) {
+            try ensureSelectionCaptureAllowed()
+            guard let coordinator = selectionCoordinator else {
+                throw SelectionTranslateError.translatorUnavailable
             }
             await coordinator.selectBackend(kind: backend, modelIdentifier: model)
             try ensureSelectionCaptureAllowed()
-            let optimized = try await coordinator.completePlain(
-                system: PromptOptimizationInstructions.system(for: mode),
-                user: PromptOptimizationInstructions.userContent(for: capped, mode: mode),
-                backend: backend
-            )
-            let trimmed = optimized.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { throw SelectionTranslateError.emptyResult }
-            return trimmed
+
+            var uniqueOrder: [String] = []
+            var seen = Set<String>()
+            for text in texts {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+                uniqueOrder.append(trimmed)
+            }
+            guard !uniqueOrder.isEmpty else {
+                return texts
+            }
+
+            let maxBatchItems = min(16, 24)
+            let maxBatchChars = 3_000
+            var batches: [[String]] = []
+            var current: [String] = []
+            var currentChars = 0
+            for item in uniqueOrder {
+                let added = item.count
+                if !current.isEmpty && (current.count >= maxBatchItems || currentChars + added > maxBatchChars) {
+                    batches.append(current)
+                    current = []
+                    currentChars = 0
+                }
+                current.append(item)
+                currentChars += added
+            }
+            if !current.isEmpty {
+                batches.append(current)
+            }
+
+            var translatedBySource: [String: String] = [:]
+            for batch in batches {
+                try Task.checkCancellation()
+                try ensureSelectionCaptureAllowed()
+                let revision = nextSelectionRevision()
+                let regions = batch.map { source in
+                    TextRegion(
+                        id: UUID(),
+                        sourceText: source,
+                        screenFrame: .zero,
+                        confidence: 1,
+                        source: .accessibility,
+                        windowRevision: revision
+                    )
+                }
+                let descriptor = ActiveWindowDescriptor(
+                    pid: 0,
+                    bundleIdentifier: "screenshot.blocks",
+                    windowID: nil,
+                    frame: .zero,
+                    revision: revision,
+                    invalidatesOverlay: false
+                )
+                let snapshot = CaptureSnapshot(
+                    window: CapturedWindow(descriptor: descriptor, regions: regions, source: .pageText)
+                )
+                do {
+                    let output = try await Self.runSelectionTranslate(
+                        coordinator,
+                        snapshot: snapshot,
+                        backend: backend,
+                        model: model,
+                        targetLanguage: direction.targetLanguage
+                    )
+                    for item in output.translations {
+                        let cleaned = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleaned.isEmpty {
+                            translatedBySource[item.region.sourceText] = cleaned
+                        }
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as TranslationError where Self.isRecoverableSelectionFailure(error) {
+                    for source in batch {
+                        try Task.checkCancellation()
+                        do {
+                            let single = try await Self.plainSelectionFallback(
+                                source,
+                                coordinator: coordinator,
+                                backend: backend,
+                                permissions: permissions,
+                                logger: logger,
+                                reason: Self.fallbackReason(for: error),
+                                direction: direction
+                            )
+                            translatedBySource[source] = single
+                        } catch let fallbackError as SelectionTranslateError where fallbackError == .noTranslationNeeded {
+                            translatedBySource[source] = source
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            translatedBySource[source] = source
+                        }
+                    }
+                } catch let error as TranslationError {
+                    throw Self.selectionError(from: error)
+                }
+            }
+
+            return texts.map { original in
+                let trimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return original }
+                return translatedBySource[trimmed] ?? original
+            }
         }
     }
 
@@ -930,6 +1167,9 @@ public final class TranslationSession {
                           SelectionTranslateSupport.isProperNounPhrase(chunk) {
                     throw SelectionTranslateError.noTranslationNeeded
                 } else {
+                    // `streamPlain` already executed the plain prompt; skip a
+                    // duplicate `plainSelectionFallback` call if structured
+                    // retry also echoes or fails.
                     resolved = try await Self.translateOneSelectionChunk(
                         chunk,
                         coordinator: coordinator,
@@ -938,7 +1178,8 @@ public final class TranslationSession {
                         permissions: permissions,
                         logger: logger,
                         revision: nextSelectionRevision(),
-                        direction: direction
+                        direction: direction,
+                        allowPlainFallback: false
                     )
                 }
             } catch let error as SelectionTranslateError
@@ -1032,6 +1273,8 @@ public final class TranslationSession {
                     // Page already translated / nothing eligible: stay quiet,
                     // never fall back to bubbles on a healthy channel.
                     self.inPageCooldownUntil = Date().addingTimeInterval(5)
+                    return
+                case .protected:
                     return
                 case .channelFailed:
                     self.inPageCooldownUntil = Date().addingTimeInterval(5)
@@ -1132,6 +1375,7 @@ public final class TranslationSession {
     /// applied nothing means the page simply has nothing to translate.
     private enum InPageOutcome {
         case applied(Int)
+        case protected
         case channelFailed
     }
 
@@ -1139,8 +1383,10 @@ public final class TranslationSession {
     /// coordinator -> apply. Overlay bubbles are never used on this path.
     private func runInPageTranslation(descriptor: ActiveWindowDescriptor, inPage: any InPageTranslating) async -> InPageOutcome {
         do {
+            try permissions.snapshot.validateCapture(source: .pageText)
             logger.event("inpage_stage", fields: ["stage": "extract"])
             let rawTexts = try await inPage.extract(windowRevision: descriptor.revision)
+            try permissions.snapshot.validateCapture(source: .pageText)
             var seenIDs = Set<UUID>()
             var seenNodeIDs = Set<String>()
             var texts: [InPageText] = []
@@ -1160,6 +1406,7 @@ public final class TranslationSession {
             logger.event("inpage_stage", fields: ["stage": "translating", "count": String(texts.count)])
             var replacements: [InPageReplacement] = []
             for (language, group) in Dictionary(grouping: texts, by: { $0.sourceLanguage }) {
+                try permissions.snapshot.validateCapture(source: .pageText)
                 let regions = group.map { text in
                     TextRegion(id: text.id, sourceText: text.text, screenFrame: .zero,
                                confidence: 1, source: .accessibility, windowRevision: descriptor.revision)
@@ -1178,6 +1425,7 @@ public final class TranslationSession {
                     return InPageReplacement(nodeID: nodeID, text: translation.text)
                 }
             }
+            try permissions.snapshot.validateCapture(source: .pageText)
             try await inPage.apply(replacements)
             logger.event("inpage_rendered", fields: [
                 "count": String(replacements.count), "revision": String(descriptor.revision)
@@ -1186,12 +1434,14 @@ public final class TranslationSession {
             return .applied(replacements.count)
         } catch is CancellationError {
             return .applied(0)
-        } catch let error as CustomStringConvertible {
-            logger.event("inpage_failed", fields: ["status": "error", "reason": error.description])
-            statusHandler(.listening)
-            return .channelFailed
+        } catch let error as CaptureError {
+            handle(error)
+            return .protected
         } catch {
-            logger.event("inpage_failed", fields: ["status": "error"])
+            logger.event("inpage_failed", fields: [
+                "status": "error",
+                "reason": Self.sanitizedLogReason(for: error)
+            ])
             statusHandler(.listening)
             return .channelFailed
         }
@@ -1412,10 +1662,66 @@ public final class TranslationSession {
             return
         }
         var fields = ["status": status.rawValue]
-        if code == "capture_failed" { fields["reason"] = error.description }
+        if code == "capture_failed" { fields["reason"] = Self.sanitizedLogReason(for: error) }
         logger.event(code, fields: fields)
         if status == .listening { overlay.hideAll() }
         statusHandler(status)
+    }
+
+    private nonisolated static func sanitizedLogReason(for error: Error) -> String {
+        if let cdp = error as? CDPError {
+            return cdp.errorCode.rawValue
+        }
+        if let translation = error as? TranslationError {
+            switch translation {
+            case .invalidRequest: return "invalid_request"
+            case .missingCredential: return "missing_credential"
+            case .unauthorized: return "unauthorized"
+            case .forbidden: return "forbidden"
+            case .rateLimited: return "rate_limited"
+            case .serverFailure: return "server_failure"
+            case .timeout: return "timeout"
+            case .networkFailure: return "network_failure"
+            case .redirectRejected: return "redirect_rejected"
+            case .modelUnavailable: return "model_unavailable"
+            case .invalidConfiguration: return "invalid_configuration"
+            case .invalidResponse: return "invalid_response"
+            }
+        }
+        if let coordinatorError = error as? TranslationCoordinatorError {
+            switch coordinatorError {
+            case .backendNotConfigured: return "backend_not_configured"
+            case .invalidModel: return "invalid_model"
+            case .staleRevision: return "stale_revision"
+            case .circuitOpen: return "circuit_open"
+            case .visionUnavailable: return "vision_unavailable"
+            }
+        }
+        if let captureError = error as? CaptureError {
+            switch captureError {
+            case .permissionRequired: return "permission_required"
+            case .protected: return "protected"
+            case .excludedApplication: return "excluded_application"
+            case .selfApplication: return "self_application"
+            case .accessibilityUnavailable: return "accessibility_unavailable"
+            case .captureFailed: return "capture_failed"
+            case .ocrFailed: return "ocr_failed"
+            case .unsupported: return "unsupported"
+            case .noActiveWindow: return "no_active_window"
+            case .invalidWindow: return "invalid_window"
+            case .cancelled: return "cancelled"
+            }
+        }
+        if let bridgeError = error as? ExtensionBridgeError {
+            switch bridgeError {
+            case .translatorInactive: return "translator_inactive"
+            case .translatorUnavailable: return "translator_unavailable"
+            }
+        }
+        if error is URLError {
+            return "url_error"
+        }
+        return "unknown_error"
     }
 
     private func makeEventSink() -> EngineEventSink {
@@ -1442,28 +1748,6 @@ public final class TranslationSession {
                     self.handle(error)
                 }
             }
-        }
-    }
-
-    private func handle(_ event: EngineEvent) {
-        switch event {
-        case .stateChanged(let state):
-            logger.event("engine_state", fields: ["status": state.rawValue])
-        case .snapshotReceived(let count, let revision):
-            logger.event("engine_snapshot", fields: ["region_count": String(count), "revision": String(revision)])
-        case .batchCompleted(let count):
-            logger.event("engine_batch", fields: ["item_count": String(count)])
-        case .completed(let metrics):
-            logger.event("engine_completed", fields: [
-                "status": metrics.status.rawValue,
-                "translated_count": String(metrics.translatedRegionCount),
-                "duration_ms": String(metrics.durationMilliseconds)
-            ])
-        case .failed(let status):
-            logger.event("engine_failed", fields: ["status": status.rawValue])
-        case .captureBlocked(let error, let revision):
-            guard isRunning, revision == activeRevision || revision == submittedRevision else { return }
-            handle(error)
         }
     }
 }

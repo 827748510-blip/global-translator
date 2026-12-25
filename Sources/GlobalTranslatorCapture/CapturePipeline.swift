@@ -11,12 +11,12 @@ public final class CapturePipeline: @unchecked Sendable {
     public let ownBundleIdentifier: String?
     public let maximumPreviousSnapshots: Int
 
-    private let cropPreparer: CloudCropPreparer
     private let lock = NSLock()
     private var previousSnapshots: [FingerprintKey: CaptureSnapshot] = [:]
     private var previousOrder: [FingerprintKey] = []
     private var axCooldownUntil: [FingerprintKey: TimeInterval] = [:]
     private let axFailureCooldownSeconds: TimeInterval = 8.0
+    private let maximumAXCooldownEntries = 256
 
     public convenience init(
         ownBundleIdentifier: String? = Bundle.main.bundleIdentifier,
@@ -52,7 +52,6 @@ public final class CapturePipeline: @unchecked Sendable {
         self.ownBundleIdentifier = ownBundleIdentifier
         self.translatedBundleIdentifiers = translatedBundleIdentifiers
         self.maximumPreviousSnapshots = min(max(maximumPreviousSnapshots, 0), 128)
-        cropPreparer = CloudCropPreparer()
     }
 
     public func capture(_ descriptor: ActiveWindowDescriptor) async throws -> CaptureSnapshot {
@@ -94,7 +93,13 @@ public final class CapturePipeline: @unchecked Sendable {
             throw error
         case .unavailable(.accessibilityUnavailable):
             lock.withLock {
-                axCooldownUntil[key] = ProcessInfo.processInfo.systemUptime + axFailureCooldownSeconds
+                let currentUptime = ProcessInfo.processInfo.systemUptime
+                axCooldownUntil = axCooldownUntil.filter { $0.value > currentUptime }
+                if axCooldownUntil[key] == nil && axCooldownUntil.count >= maximumAXCooldownEntries,
+                   let oldestKey = axCooldownUntil.min(by: { $0.value < $1.value })?.key {
+                    axCooldownUntil.removeValue(forKey: oldestKey)
+                }
+                axCooldownUntil[key] = currentUptime + axFailureCooldownSeconds
             }
         case .regions, .empty, .unavailable:
             break
@@ -149,11 +154,6 @@ public final class CapturePipeline: @unchecked Sendable {
         fingerprintStore.remember(fingerprint, for: key)
         remember(snapshot, for: key)
         return snapshot
-    }
-
-    public func prepareCloudCrops(snapshot: CaptureSnapshot) -> [PreparedCloudCrop] {
-        guard let image = snapshot.capturedImage else { return [] }
-        return cropPreparer.prepare(image: image, regions: snapshot.regions, windowFrame: snapshot.descriptor.frame)
     }
 
     private func validate(_ descriptor: ActiveWindowDescriptor) throws {
