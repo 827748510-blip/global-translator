@@ -264,4 +264,33 @@ for (let i = 19; i >= 0; i--) {
 }
 assertEqual(cues.activeCue(unsortedCues, 10.5).text, "Unsorted 5", "unsorted cue list falls back to linear scan");
 
+// P3: fromCodePoint for supplementary plane emoji, no double-unescaping of &amp;lt;,
+// CR (\r) + whitespace blank line separators, and Traditional Chinese cue detection.
+assertEqual(cues.normalizeCueText("Smile &#x1F600; and &#128512;"), "Smile 😀 and 😀", "fromCodePoint emoji entities");
+assertEqual(cues.normalizeCueText("Bad &#99999999; ok"), "Bad ok", "out-of-range numeric entity safely dropped");
+assertEqual(cues.normalizeCueText("Safe &amp;lt;script&amp;gt; &amp;#39;test&amp;#39;"), "Safe &lt;script&gt; &#39;test&#39;", "no double-unescape of &amp;");
+
+const crAndSpacedSrt = [
+  "1",
+  "00:00:01,000 --> 00:00:03,000",
+  "Line from CR",
+  "   ",
+  "2",
+  "00:00:04,000 --> 00:00:06,000",
+  "Second CR line"
+].join("\r");
+const crCues = cues.parseSrt(crAndSpacedSrt);
+assertEqual(crCues.length, 2, "CR + whitespace blank line srt count");
+assertEqual(crCues[0].text, "Line from CR", "CR first cue");
+assertEqual(crCues[1].text, "Second CR line", "CR second cue");
+
+const spacedVtt = "WEBVTT\r\t\r00:00:01.000 --> 00:00:03.000\rHello VTT CR\r  \r00:00:04.000 --> 00:00:06.000\rNext VTT";
+const spacedVttCues = cues.parseVtt(spacedVtt);
+assertEqual(spacedVttCues.length, 2, "CR + whitespace blank line vtt count");
+assertEqual(spacedVttCues[0].text, "Hello VTT CR", "VTT CR first cue");
+
+assertEqual(cues.shouldSendForVideoTranslate("這是一個測試字幕"), true, "traditional chinese subtitle translated");
+assertEqual(cues.shouldSendForVideoTranslate("歡迎訂閱本頻道並開啟提醒"), true, "traditional UI subtitle translated");
+assertEqual(cues.hasForeignCues([{ start: 0, end: 2, text: "請先開啟播放器字幕設定" }]), true, "traditional cue list counts as translatable");
+
 console.log("extension/subtitle-cues.test.js ok");

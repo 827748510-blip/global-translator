@@ -141,3 +141,55 @@ assertEqual(
   false,
   "English page with short Chinese snippet stays eligible"
 );
+
+// P3: High-frequency Traditional UI characters are detected and have zero overlap with SIMPLIFIED_ONLY.
+for (const trad of ["顯示更多", "編輯內容", "刪除紀錄", "下載檔案", "發表評論", "訂閱頻道", "隱藏字幕", "檢查更新"]) {
+  assertEqual(filter.hasTraditionalChinese(trad), true, "traditional UI detected: " + trad);
+  assertEqual(filter.shouldSendForPageTranslate(trad), true, "traditional UI sent: " + trad);
+  assertEqual(filter.shouldSendForPageTranslate(trad, "zh-CN"), true, "traditional UI sent on zh-CN: " + trad);
+}
+const tradChars = filter.TRADITIONAL_ONLY.source.slice(1, -1);
+const simpChars = filter.SIMPLIFIED_ONLY.source.slice(1, -1);
+for (const ch of tradChars) {
+  if (simpChars.includes(ch)) {
+    throw new Error("TRADITIONAL_ONLY overlaps SIMPLIFIED_ONLY on character: " + ch);
+  }
+}
+
+// P1-EXT-7: Predominantly Simplified Chinese page still translates embedded foreign comments/paragraphs
+// while skipping Han-only Simplified UI and isolated Latin brand names.
+assertEqual(
+  filter.shouldSendForPageTranslate("所有媒体", "zh-TW", { likelySimplifiedChinesePage: true }),
+  false,
+  "misdeclared zh-TW Simplified UI skipped"
+);
+assertEqual(
+  filter.shouldSendForPageTranslate("Flow", "en", { likelySimplifiedChinesePage: true }),
+  false,
+  "isolated Latin brand skipped on Simplified Chinese page"
+);
+assertEqual(
+  filter.shouldSendForPageTranslate("Fix memory leak when closing browser tab", "zh-CN", { likelySimplifiedChinesePage: true }),
+  true,
+  "English comment allowed on Chinese UI page"
+);
+assertEqual(
+  filter.shouldSendForPageTranslate("すごくわかりやすい解説でした！", "zh-CN", { likelySimplifiedChinesePage: true }),
+  true,
+  "Japanese comment allowed on Chinese UI page"
+);
+assertEqual(
+  filter.shouldSendForPageTranslate("정말 유익한 영상입니다", "zh-CN", { likelySimplifiedChinesePage: true }),
+  true,
+  "Korean comment allowed on Chinese UI page"
+);
+assertEqual(
+  filter.shouldSendForPageTranslate("Отличное объяснение, спасибо!", "zh-CN", { likelySimplifiedChinesePage: true }),
+  true,
+  "Russian comment allowed on Chinese UI page"
+);
+assertEqual(
+  filter.shouldSendForPageTranslate("請先訂閱本頻道並開啟通知", "zh-CN", { likelySimplifiedChinesePage: true }),
+  true,
+  "Traditional Chinese comment allowed on Chinese UI page"
+);

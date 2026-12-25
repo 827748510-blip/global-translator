@@ -9,17 +9,49 @@
       ? Math.floor(options.maxSize)
       : 64;
     const items = [];
+    const jobByPromise = new WeakMap();
     let busy = false;
+    let activeJob = null;
+
+    function abortJobController(job) {
+      if (!job || job.aborted) return false;
+      job.aborted = true;
+      if (job.controller && typeof job.controller.abort === "function") {
+        try { job.controller.abort(); } catch (_error) {}
+        return true;
+      }
+      return false;
+    }
+
+    function cancelJobInternal(job) {
+      if (!job) return false;
+      const idx = items.indexOf(job);
+      if (idx !== -1) {
+        items.splice(idx, 1);
+        job.reject(new Error("tab cancelled"));
+        return true;
+      }
+      if (activeJob === job) {
+        return abortJobController(job);
+      }
+      return false;
+    }
 
     function enqueue(work, lane, tabId) {
-      return new Promise((resolve, reject) => {
+      let createdJob = null;
+      const promise = new Promise((resolve, reject) => {
+        const hasTab = tabId !== undefined && tabId !== null;
         const job = {
           work,
           lane: lane === "video" ? "video" : "page",
-          tabId: tabId !== undefined && tabId !== null ? tabId : null,
+          tabIds: hasTab ? new Set([tabId]) : new Set(),
+          hasAnonymousSubscriber: !hasTab,
+          controller: null,
+          aborted: false,
           resolve,
           reject
         };
+        createdJob = job;
         if (items.length >= maxSize) {
           let evictIndex = -1;
           for (let i = 0; i < items.length; i++) {
@@ -47,16 +79,56 @@
         }
         pump();
       });
+      if (createdJob) {
+        jobByPromise.set(promise, createdJob);
+      }
+      return promise;
+    }
+
+    function attachTab(promise, tabId) {
+      const job = jobByPromise.get(promise);
+      if (!job) return false;
+      if (tabId === undefined || tabId === null) {
+        job.hasAnonymousSubscriber = true;
+      } else {
+        job.tabIds.add(tabId);
+      }
+      return true;
+    }
+
+    function detachTab(promise, tabId) {
+      const job = jobByPromise.get(promise);
+      if (!job) return false;
+      if (tabId === undefined || tabId === null) return false;
+      if (!job.tabIds.delete(tabId)) return false;
+      if (job.tabIds.size === 0 && !job.hasAnonymousSubscriber) {
+        return cancelJobInternal(job);
+      }
+      return false;
+    }
+
+    function cancelJob(promise) {
+      const job = jobByPromise.get(promise);
+      return cancelJobInternal(job);
     }
 
     function cancelByTab(tabId) {
       if (tabId === undefined || tabId === null) return 0;
       let removed = 0;
       for (let i = items.length - 1; i >= 0; i--) {
-        if (items[i].tabId === tabId) {
-          const cancelled = items.splice(i, 1)[0];
+        const job = items[i];
+        if (!job.tabIds.delete(tabId)) continue;
+        if (job.tabIds.size === 0 && !job.hasAnonymousSubscriber) {
+          items.splice(i, 1);
           removed++;
-          if (cancelled) cancelled.reject(new Error("tab cancelled"));
+          job.reject(new Error("tab cancelled"));
+        }
+      }
+      if (activeJob && activeJob.tabIds.delete(tabId)) {
+        if (activeJob.tabIds.size === 0 && !activeJob.hasAnonymousSubscriber) {
+          if (abortJobController(activeJob)) {
+            removed++;
+          }
         }
       }
       return removed;
@@ -71,16 +143,25 @@
       const job = items.shift();
       if (!job) return;
       busy = true;
+      activeJob = job;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      job.controller = controller;
+      if (job.aborted && controller) {
+        try { controller.abort(); } catch (_error) {}
+      }
       Promise.resolve()
-        .then(() => job.work())
+        .then(() => job.work(controller ? controller.signal : undefined))
         .then(job.resolve, job.reject)
         .finally(() => {
+          if (activeJob === job) {
+            activeJob = null;
+          }
           busy = false;
           pump();
         });
     }
 
-    return { enqueue, cancelByTab, size };
+    return { enqueue, attachTab, detachTab, cancelJob, cancelByTab, size };
   }
 
   const api = { createBridgeQueue };

@@ -40,9 +40,9 @@
   const HANGUL = /[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF]/;
   // Characters used only in Traditional Chinese. A hit means the node still
   // needs translation so the bridge can convert it to Simplified Chinese.
-  const TRADITIONAL_ONLY = /[們這說時個學國為會來對開關於與機樣點電話見覺認識讓從麼兒頭實現發變邊過還進運遠選門問間隊際陸隨險難雖靜響頁項順須預領題顏風飛飯飲館馬驗體車東語讀寫書錢買賣資產給帶張場廠廣樓臺灣萬專師傳價億優儲兩內網線組織統經維護軟應該誰請謝歡樂愛錯權確證據庫檔設計畫圖標簽範圍環瀏覽擴縮啟動執誤訊號碼輸連斷續聽講聲錄製複雜亂鐘]/;
+  const TRADITIONAL_ONLY = /[們這說時個學國為會來對開關於與機樣點電話見覺認識讓從麼兒頭實現發變邊過還進運遠選門問間隊際陸隨險難雖靜響頁項順須預領題顏風飛飯飲館馬驗體車東語讀寫書錢買賣資產給帶張場廠廣樓臺灣萬專師傳價億優儲兩內網線組織統經維護軟應該誰請謝歡樂愛錯權確證據庫檔設計畫圖標簽範圍環瀏覽擴縮啟動執誤訊號碼輸連斷續聽講聲錄製複雜亂鐘顯編輯刪載評論頻訂閱隱閉紀帳轉換單籤鏈備條報導檢測試鍵盤歷贊譯簡無詢聯繫員議協業務處總結擊]/;
   // Simplified counterparts exclusively used in Simplified Chinese (zero overlap with TRADITIONAL_ONLY).
-  const SIMPLIFIED_ONLY = /[们这说时个学国为会来对开关与机样点电话见觉认识让从么儿头实现发变边过还进运远选门问间队际陆随险难虽静响页项顺须预领题颜风飞饭饮馆马验体车东语读写书钱买卖资产给带张场厂广楼台湾万专师传价亿优储两内网线组织统经维护软应该谁请谢欢乐爱错权确证据库档设计画图标范围环浏览扩缩启动执误讯号码输连断续听讲声录制复杂乱钟]/;
+  const SIMPLIFIED_ONLY = /[们这说时个学国为会来对开关与机样点电话见觉认识让从么儿头实现发变边过还进运远选门问间队际陆随险难虽静响页项顺须预领题颜风飞饭饮馆马验体车东语读写书钱买卖资产给带张场厂广楼台湾万专师传价亿优储两内网线组织统经维护软应该谁请谢欢乐爱错权确证据库档设计画图标签范围环浏览扩缩启动执误讯号码输连断续听讲声录制复杂乱钟显编辑删载评论频订阅隐闭纪账转换单链备条报导检测试键盘历赞译简无询联员议协业务处总结击]/;
 
   // Any Unicode letter counts, so Cyrillic, Arabic, Hebrew, Greek, Thai,
   // Devanagari, kana, hangul, ... are no longer dropped before the bridge.
@@ -274,15 +274,27 @@
     return hanCount >= 12 && simpOnlyCount >= 3 && tradOnlyCount * 3 <= simpOnlyCount && hanRatio >= 0.65;
   }
 
+  function hasTraditionalChinese(value) {
+    return TRADITIONAL_ONLY.test(String(value || ""));
+  }
+
   // Page-bridge gate: every script is eligible (Latin, CJK, Cyrillic, Arabic,
   // Hebrew, Greek, Thai, Devanagari, kana, hangul, ...). Only Simplified
   // Chinese and Core's non-translatable fragments stay as the source text.
-  function shouldSendForPageTranslate(text, pageLanguage) {
+  // When options.likelySimplifiedChinesePage is true, treat the page as
+  // Simplified Chinese for Han-only disambiguation and skip isolated Latin
+  // brand/product words (e.g. "Flow"), while allowing genuine foreign phrases
+  // and non-Han foreign scripts (English sentences, kana, hangul, Cyrillic...)
+  // to translate normally.
+  function shouldSendForPageTranslate(text, pageLanguage, options) {
     const value = String(text || "").trim();
     if (value.length < 2) return false;
     if (PUA_RE.test(value)) return false;
     if (!hasLetter(value)) return false;
-    if (isAlreadyTargetLanguage(value, pageLanguage)) return false;
+    const likelySimplified = Boolean(options && options.likelySimplifiedChinesePage);
+    const effectiveLang = likelySimplified ? "zh-cn" : pageLanguage;
+    if (isAlreadyTargetLanguage(value, effectiveLang)) return false;
+    if (likelySimplified && isLatinProductWord(value)) return false;
     return shouldTranslate(value);
   }
 
@@ -291,7 +303,11 @@
     shouldTranslate,
     shouldSendForPageTranslate,
     isIconFontFamily,
-    isLikelySimplifiedChinesePage
+    isLikelySimplifiedChinesePage,
+    hasTraditionalChinese,
+    isForeignCJKPage,
+    TRADITIONAL_ONLY,
+    SIMPLIFIED_ONLY
   };
   root.GlobalTranslatorTextFilter = api;
   if (typeof module !== "undefined" && module.exports) {

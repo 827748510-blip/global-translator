@@ -9,10 +9,30 @@
   const SOURCE_PAGE = "gt-youtube-captions";
   const SOURCE_ISOLATED = "gt-youtube-captions-isolated";
   const YOUTUBE_PROBE_MS = 8000;
+  const MAX_TIMEDTEXT_BYTES = 2 * 1024 * 1024;
+  const MAX_LIVE_BYTES = 64 * 1024;
+  const MAX_CUES = 5000;
+  const RATE_WINDOW_MS = 1000;
+  const MAX_TIMEDTEXT_PER_SEC = 5;
+  const MAX_LIVE_PER_SEC = 30;
+  const CAPTION_HOST_SELECTOR = "ytd-player, #movie_player, .html5-video-player, .ytp-caption-window-container, .caption-window, .ytp-caption-window-bottom, ytd-watch-flexy, ytd-shorts";
 
   const MESSAGES = Object.freeze({
     noYouTubeCaptions: "未检测到外语字幕（请先打开 YouTube 字幕）"
   });
+
+  function utf8ByteLength(str) {
+    if (typeof str !== "string") return 0;
+    if (typeof TextEncoder === "function") {
+      return new TextEncoder().encode(str).length;
+    }
+    return str.length * 2;
+  }
+
+  function capCues(list) {
+    if (!Array.isArray(list)) return [];
+    return list.length > MAX_CUES ? list.slice(0, MAX_CUES) : list;
+  }
 
   function isYouTubeHost(hostname) {
     const host = String(hostname || "").toLowerCase().replace(/\.$/, "");
@@ -167,19 +187,22 @@
   }
 
   function parseTimedText(body, fmtHint) {
+    if (typeof body === "string" && utf8ByteLength(body) > MAX_TIMEDTEXT_BYTES) {
+      return [];
+    }
     const fmt = sniffFmt(body, fmtHint);
-    if (fmt === "json3") return parseJson3(body);
-    if (fmt === "vtt" && Cues) return Cues.parseVtt(body);
-    if (fmt === "srv1") return parseSrv1(body);
-    if (fmt === "srv3") return parseSrv3(body);
-    if (fmt === "ttml") return parseTtml(body);
+    if (fmt === "json3") return capCues(parseJson3(body));
+    if (fmt === "vtt" && Cues) return capCues(Cues.parseVtt(body));
+    if (fmt === "srv1") return capCues(parseSrv1(body));
+    if (fmt === "srv3") return capCues(parseSrv3(body));
+    if (fmt === "ttml") return capCues(parseTtml(body));
     const jsonTry = parseJson3(body);
-    if (jsonTry.length > 0) return jsonTry;
+    if (jsonTry.length > 0) return capCues(jsonTry);
     const srv1Try = parseSrv1(body);
-    if (srv1Try.length > 0) return srv1Try;
+    if (srv1Try.length > 0) return capCues(srv1Try);
     const srv3Try = parseSrv3(body);
-    if (srv3Try.length > 0) return srv3Try;
-    if (Cues && /^\s*WEBVTT\b/i.test(String(body || ""))) return Cues.parseVtt(body);
+    if (srv3Try.length > 0) return capCues(srv3Try);
+    if (Cues && /^\s*WEBVTT\b/i.test(String(body || ""))) return capCues(Cues.parseVtt(body));
     return [];
   }
 
@@ -222,9 +245,10 @@
     return unique.join(" ");
   }
 
-  function collectSelectorText(root, selector) {
+  function collectSelectorText(root, selector, depth) {
     const parts = [];
-    if (!root || !root.querySelectorAll) return parts;
+    const currentDepth = depth || 0;
+    if (!root || !root.querySelectorAll || currentDepth > 4) return parts;
     const direct = root.querySelectorAll(selector);
     for (let i = 0; i < direct.length; i++) {
       const text = Cues ? Cues.normalizeCueText(direct[i].textContent) : String(direct[i].textContent || "").trim();
@@ -232,12 +256,11 @@
     }
     if (parts.length > 0) return parts;
 
-    const hosts = root.querySelectorAll("ytd-player, .html5-video-player, .ytp-caption-window-container");
-    const scopes = hosts.length > 0 ? hosts : root.querySelectorAll("*");
-    for (let i = 0; i < scopes.length; i++) {
-      const el = scopes[i];
+    const hosts = root.querySelectorAll(CAPTION_HOST_SELECTOR);
+    for (let i = 0; i < hosts.length; i++) {
+      const el = hosts[i];
       if (!el || !el.shadowRoot || !el.shadowRoot.querySelectorAll) continue;
-      const nested = collectSelectorText(el.shadowRoot, selector);
+      const nested = collectSelectorText(el.shadowRoot, selector, currentDepth + 1);
       for (let j = 0; j < nested.length; j++) parts.push(nested[j]);
     }
     return parts;
@@ -330,6 +353,7 @@
   function syncFromDom(video) {
     if (!enabled) return;
     if (typeof document === "undefined") return;
+    ensureDomWatch();
     const player = video || primaryVideo(document);
     const text = collectDomCaptionText(document);
     const time = player && Number.isFinite(Number(player.currentTime)) ? Number(player.currentTime) : 0;
@@ -377,14 +401,29 @@
   let videoId = "";
   let changeHandler = null;
   let domObserver = null;
+  let domObservedRoot = null;
+  let domObservedIsFallback = false;
   let domTimer = null;
   let messageListener = null;
   let navigateListener = null;
   let lastDomCaptionText = "";
+  let timedtextTimestamps = [];
+  let liveTimestamps = [];
 
-  function notify() {
+  function allowRate(bucket, maxPerWindow) {
+    const now = Date.now();
+    const cutoff = now - RATE_WINDOW_MS;
+    while (bucket.length > 0 && bucket[0] < cutoff) {
+      bucket.shift();
+    }
+    if (bucket.length >= maxPerWindow) return false;
+    bucket.push(now);
+    return true;
+  }
+
+  function notify(reason) {
     if (typeof changeHandler === "function") {
-      try { changeHandler(); } catch (_error) {}
+      try { changeHandler({ reason: reason || "captions" }); } catch (_error) {}
     }
   }
 
@@ -399,26 +438,30 @@
     if (!nextId || nextId === videoId) return;
     videoId = nextId;
     resetCues();
-    notify();
+    ensureDomWatch();
+    notify("navigate");
   }
 
   function applyTimedText(body, fmtHint) {
+    if (typeof body !== "string" || !body) return;
+    if (utf8ByteLength(body) > MAX_TIMEDTEXT_BYTES) return;
     const parsed = parseTimedText(body, fmtHint);
     if (parsed.length === 0) return;
     timedtextCues = parsed;
-    notify();
+    notify("captions");
   }
 
   function readDomCaptions() {
     if (!enabled) return;
     if (typeof document === "undefined") return;
+    ensureDomWatch();
     const player = primaryVideo(document);
     const text = collectDomCaptionText(document);
     if (text === lastDomCaptionText && !text && liveCues.length === 0) return;
     lastDomCaptionText = text;
     const time = player && Number.isFinite(Number(player.currentTime)) ? Number(player.currentTime) : 0;
     liveCues = adoptLiveCaption(liveCues, text, time);
-    if (liveCues.length > 0 || text) notify();
+    if (liveCues.length > 0 || text) notify("captions");
   }
 
   function scheduleDomRead() {
@@ -429,14 +472,40 @@
     }, 80);
   }
 
+  function preferredCaptionRoot() {
+    if (typeof document === "undefined" || !document.querySelector) return null;
+    return document.querySelector(".ytp-caption-window-container, .html5-video-player, ytd-player");
+  }
+
+  function ensureDomWatch() {
+    if (!enabled || typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const preferred = preferredCaptionRoot();
+    const disconnected = !domObservedRoot || domObservedRoot.isConnected === false;
+    const shouldUpgradeFallback = domObservedIsFallback && Boolean(preferred);
+    if (domObserver && !disconnected && !shouldUpgradeFallback) return;
+    if (domObserver) {
+      try { domObserver.disconnect(); } catch (_error) {}
+    } else {
+      domObserver = new MutationObserver(scheduleDomRead);
+    }
+    const target = preferred || document.body || document.documentElement;
+    if (!target) {
+      domObservedRoot = null;
+      domObservedIsFallback = false;
+      return;
+    }
+    domObservedRoot = target;
+    domObservedIsFallback = !preferred;
+    try {
+      domObserver.observe(target, { childList: true, subtree: true, characterData: true });
+    } catch (_error) {
+      domObservedRoot = null;
+      domObservedIsFallback = false;
+    }
+  }
+
   function startDomWatch() {
-    if (domObserver || typeof document === "undefined" || typeof MutationObserver === "undefined") return;
-    domObserver = new MutationObserver(scheduleDomRead);
-    const root = (document.querySelector && document.querySelector(".ytp-caption-window-container, .html5-video-player, ytd-player")) ||
-      document.body ||
-      document.documentElement;
-    if (!root) return;
-    domObserver.observe(root, { childList: true, subtree: true, characterData: true });
+    ensureDomWatch();
   }
 
   function stopDomWatch() {
@@ -444,6 +513,8 @@
       try { domObserver.disconnect(); } catch (_error) {}
     }
     domObserver = null;
+    domObservedRoot = null;
+    domObservedIsFallback = false;
     if (domTimer) clearTimeout(domTimer);
     domTimer = null;
   }
@@ -471,16 +542,21 @@
     if (!messageListener) {
       messageListener = function (event) {
         if (event.source !== window) return;
+        if (typeof location !== "undefined" && event.origin !== location.origin) return;
         const data = event.data;
         if (!data || data.source !== SOURCE_PAGE) return;
         if (data.kind === "timedtext") {
+          if (typeof data.body !== "string" || utf8ByteLength(data.body) > MAX_TIMEDTEXT_BYTES) return;
+          if (!allowRate(timedtextTimestamps, MAX_TIMEDTEXT_PER_SEC)) return;
           applyTimedText(data.body, data.fmtHint);
         } else if (data.kind === "live") {
+          if (typeof data.body !== "string" || utf8ByteLength(data.body) > MAX_LIVE_BYTES) return;
+          if (!allowRate(liveTimestamps, MAX_LIVE_PER_SEC)) return;
           const player = primaryVideo(document);
           const time = Number(data.time);
           const t = Number.isFinite(time) ? time : (player ? Number(player.currentTime) || 0 : 0);
           liveCues = adoptLiveCaption(liveCues, data.body, t);
-          if (liveCues.length > 0 || data.body) notify();
+          if (liveCues.length > 0 || data.body) notify("captions");
         } else if (data.kind === "navigate") {
           const nextId = data.videoId || currentVideoId(location.href);
           if (!nextId || nextId === videoId) {
@@ -489,7 +565,8 @@
           }
           videoId = nextId;
           resetCues();
-          notify();
+          ensureDomWatch();
+          notify("navigate");
         }
       };
       window.addEventListener("message", messageListener);
@@ -511,6 +588,8 @@
     changeHandler = null;
     resetCues();
     videoId = "";
+    timedtextTimestamps = [];
+    liveTimestamps = [];
     stopDomWatch();
     if (messageListener) {
       try { window.removeEventListener("message", messageListener); } catch (_error) {}
@@ -533,6 +612,9 @@
     SOURCE_PAGE,
     SOURCE_ISOLATED,
     YOUTUBE_PROBE_MS,
+    MAX_TIMEDTEXT_BYTES,
+    MAX_LIVE_BYTES,
+    MAX_CUES,
     MESSAGES,
     isYouTubeHost,
     isTimedTextUrl,

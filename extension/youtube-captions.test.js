@@ -109,14 +109,18 @@ const shadowRoot = {
   }
 };
 const shadowHost = { shadowRoot, querySelectorAll() { return []; } };
+const queriedSelectors = [];
 const shadowDoc = {
   querySelectorAll(sel) {
-    if (sel === "*") return [shadowHost];
+    queriedSelectors.push(sel);
+    if (sel === "*") throw new Error("must not querySelectorAll('*')");
+    if (String(sel).indexOf("ytd-player") !== -1) return [shadowHost];
     return [];
   },
   querySelector() { return null; }
 };
-assertEqual(yt.collectDomCaptionText(shadowDoc), "Hello from shadow", "shadow captions");
+assertEqual(yt.collectDomCaptionText(shadowDoc), "Hello from shadow", "shadow captions via player container selector");
+assert(!queriedSelectors.includes("*"), "never falls back to unbounded querySelectorAll('*')");
 
 const parentDoc = { documentElement: { id: "html" }, body: { id: "body" } };
 assertEqual(yt.overlayParentNode(parentDoc).id, "body", "overlay mounts on body");
@@ -361,5 +365,149 @@ assert(isolatedJs.indexOf("html5-main-video, video") === -1, "isolated does not 
 assert(pageJs.indexOf("html5-main-video, video") === -1, "page does not use comma video selector");
 assert(isolatedJs.indexOf("liveCueFromNow") !== -1, "stamps live cues on player time");
 assert(isolatedJs.indexOf("primaryVideo") !== -1, "selects youtube main video");
+
+// P3: manifest.json aligns YouTube domains and excludes studio/music/tv.
+const manifestJson = JSON.parse(fs.readFileSync(path.join(__dirname, "manifest.json"), "utf8"));
+const ytScript = manifestJson.content_scripts.find((s) => s.js && s.js.includes("youtube-captions-page.js"));
+assert(ytScript && ytScript.matches.includes("https://*.youtube.com/*"), "manifest matches *.youtube.com");
+assert(ytScript && ytScript.matches.includes("https://*.youtube-nocookie.com/*"), "manifest matches *.youtube-nocookie.com");
+assert(ytScript && ytScript.matches.includes("https://youtu.be/*"), "manifest matches youtu.be");
+assert(ytScript && Array.isArray(ytScript.exclude_matches) && ytScript.exclude_matches.includes("https://studio.youtube.com/*"), "manifest excludes studio.youtube.com");
+
+// P1-EXT-4, P2-8, P3 runtime tests in VM: origin check, byte/cue caps, rate throttle,
+// typed onChange reason ("captions" vs "navigate"), and detached container auto-rebind.
+const vm = require("node:vm");
+(() => {
+  const windowListeners = new Map();
+  const docListeners = new Map();
+  const observedTargets = [];
+  let currentContainer = { id: "container-1", isConnected: true };
+  let currentHref = "https://www.youtube.com/watch?v=videoAAA111";
+
+  class MockMutationObserver {
+    constructor(cb) { this.cb = cb; this.disconnected = false; }
+    observe(target) { observedTargets.push(target); }
+    disconnect() { this.disconnected = true; }
+  }
+
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    postMessage() {}
+  };
+
+  const fakeDoc = {
+    body: { id: "body", isConnected: true },
+    documentElement: { id: "html", isConnected: true, getAttribute() { return "1"; } },
+    querySelector(sel) {
+      if (String(sel).includes("ytp-caption-window-container")) return currentContainer;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+  };
+
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: fakeDoc,
+    location: {
+      hostname: "www.youtube.com",
+      origin: "https://www.youtube.com",
+      get href() { return currentHref; }
+    },
+    URL,
+    TextEncoder,
+    MutationObserver: MockMutationObserver,
+    setTimeout,
+    clearTimeout,
+    Date,
+    GlobalTranslatorSubtitleCues: cues
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "youtube-captions.js"), "utf8"), ctx);
+  const ytRuntime = ctx.GlobalTranslatorYouTubeCaptions;
+
+  const events = [];
+  ytRuntime.start((info) => events.push(info));
+  assertEqual(observedTargets[0].id, "container-1", "observes initial caption container");
+
+  const onMessage = (windowListeners.get("message") || [])[0];
+  assert(typeof onMessage === "function", "message listener installed");
+
+  // P2-8: Foreign origin postMessage MUST be rejected.
+  onMessage({
+    source: fakeWindow,
+    origin: "https://evil.example",
+    data: { source: ytRuntime.SOURCE_PAGE, kind: "live", body: "Evil caption", time: 5 }
+  });
+  assertEqual(ytRuntime.cuesFor({ currentTime: 5 }).length, 0, "rejects cross-origin postMessage");
+
+  // P2-8: Oversized timedtext (> 2MB) MUST be rejected.
+  const hugeBody = "{\"events\":[{\"tStartMs\":0,\"dDurationMs\":1000,\"segs\":[{\"utf8\":\"" + "a".repeat(2 * 1024 * 1024 + 64) + "\"}]}]}";
+  onMessage({
+    source: fakeWindow,
+    origin: "https://www.youtube.com",
+    data: { source: ytRuntime.SOURCE_PAGE, kind: "timedtext", body: hugeBody, fmtHint: "json3" }
+  });
+  assertEqual(ytRuntime.cuesFor({ currentTime: 0.5 }).length, 0, "rejects timedtext exceeding 2MB");
+
+  // P2-8: Cue count capped at MAX_CUES (5000).
+  const manyEvents = [];
+  for (let i = 0; i < 5100; i++) {
+    manyEvents.push({ tStartMs: i * 1000, dDurationMs: 500, segs: [{ utf8: "Line " + i }] });
+  }
+  const cappedParsed = ytRuntime.parseTimedText(JSON.stringify({ events: manyEvents }), "json3");
+  assertEqual(cappedParsed.length, ytRuntime.MAX_CUES, "caps parsed cues to 5000");
+
+  // P1-EXT-4: Valid timedtext triggers onChange({ reason: "captions" }).
+  onMessage({
+    source: fakeWindow,
+    origin: "https://www.youtube.com",
+    data: { source: ytRuntime.SOURCE_PAGE, kind: "timedtext", body: json3, fmtHint: "json3" }
+  });
+  assertEqual(events[events.length - 1].reason, "captions", "timedtext emits captions reason");
+  assertEqual(ytRuntime.cuesFor({ currentTime: 0.5 })[0].text, "Hello from YouTube");
+
+  // P2-8: Rapid timedtext flood is rate-throttled after burst limit.
+  const countBeforeFlood = events.length;
+  for (let i = 0; i < 20; i++) {
+    onMessage({
+      source: fakeWindow,
+      origin: "https://www.youtube.com",
+      data: { source: ytRuntime.SOURCE_PAGE, kind: "timedtext", body: json3, fmtHint: "json3" }
+    });
+  }
+  assert(events.length - countBeforeFlood <= 5, "timedtext postMessage flood is throttled");
+
+  // P1-EXT-4 & P3: SPA navigate triggers onChange({ reason: "navigate" }), clears cues,
+  // and rebinds observer when previous container detached.
+  currentContainer.isConnected = false;
+  currentContainer = { id: "container-2", isConnected: true };
+  currentHref = "https://www.youtube.com/watch?v=videoBBB222";
+  onMessage({
+    source: fakeWindow,
+    origin: "https://www.youtube.com",
+    data: { source: ytRuntime.SOURCE_PAGE, kind: "navigate", videoId: "videoBBB222" }
+  });
+  assertEqual(events[events.length - 1].reason, "navigate", "navigate emits navigate reason");
+  assertEqual(ytRuntime.cuesFor({ currentTime: 0.5 }).length, 0, "navigate clears old cues");
+  assertEqual(observedTargets[observedTargets.length - 1].id, "container-2", "rebinds detached caption container");
+
+  ytRuntime.stop();
+})();
 
 console.log("extension/youtube-captions.test.js ok");

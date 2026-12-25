@@ -17,18 +17,18 @@
       .replace(/\{[^}]*\}/g, " ")
       .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
         const code = parseInt(hex, 16);
-        return Number.isFinite(code) ? String.fromCharCode(code) : "";
+        return Number.isFinite(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : "";
       })
       .replace(/&#(\d+);/g, (_, n) => {
         const code = Number(n);
-        return Number.isFinite(code) ? String.fromCharCode(code) : "";
+        return Number.isFinite(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : "";
       })
       .replace(/&nbsp;/gi, " ")
-      .replace(/&amp;/gi, "&")
       .replace(/&lt;/gi, "<")
       .replace(/&gt;/gi, ">")
       .replace(/&quot;/gi, "\"")
-      .replace(/&apos;/gi, "'");
+      .replace(/&apos;/gi, "'")
+      .replace(/&amp;/gi, "&");
   }
 
   function normalizeCueText(value) {
@@ -67,13 +67,13 @@
   }
 
   function parseBlocks(source, skipHeader) {
-    const text = String(source || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    const text = String(source || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
     let body = text;
     if (skipHeader && /^\s*WEBVTT\b/i.test(body)) {
-      const firstBlank = body.indexOf("\n\n");
-      body = firstBlank === -1 ? "" : body.slice(firstBlank + 2);
+      const headerEnd = body.search(/\n[ \t]*\n/);
+      body = headerEnd === -1 ? "" : body.slice(headerEnd).replace(/^\n[ \t]*\n/, "");
     }
-    const chunks = body.split(/\n{2,}/);
+    const chunks = body.split(/\n(?:[ \t]*\n)+/);
     const cues = [];
     for (let i = 0; i < chunks.length; i++) {
       const lines = chunks[i].split("\n").map((line) => line.trim()).filter(Boolean);
@@ -194,9 +194,20 @@
     return /\p{L}/u.test(value);
   }
 
+  const FALLBACK_TRADITIONAL_ONLY = /[們這說時個學國為會來對開關於與機樣點電話見覺認識讓從麼兒頭實現發變邊過還進運遠選門問間隊際陸隨險難雖靜響頁項順須預領題顏風飛飯飲館馬驗體車東語讀寫書錢買賣資產給帶張場廠廣樓臺灣萬專師傳價億優儲兩內網線組織統經維護軟應該誰請謝歡樂愛錯權確證據庫檔設計畫圖標簽範圍環瀏覽擴縮啟動執誤訊號碼輸連斷續聽講聲錄製複雜亂鐘顯編輯刪載評論頻訂閱隱閉紀帳轉換單籤鏈備條報導檢測試鍵盤歷贊譯簡無詢聯繫員議協業務處總結擊]/;
+
+  function hasTraditionalChinese(value) {
+    const filter = root && root.GlobalTranslatorTextFilter;
+    if (filter && typeof filter.hasTraditionalChinese === "function") {
+      return filter.hasTraditionalChinese(value);
+    }
+    return FALLBACK_TRADITIONAL_ONLY.test(String(value || ""));
+  }
+
   function isMostlySimplifiedChinese(value) {
     const letters = String(value || "").replace(/[\s\d.,!?;:'"()[\]{}<>/~@#$%^&*+=_|\\-]/g, "");
     if (!letters) return false;
+    if (hasTraditionalChinese(letters)) return false;
     const cjk = (letters.match(/[\u3400-\u9FFF]/g) || []).length;
     const kana = (letters.match(/[\u3040-\u30FF]/g) || []).length;
     const hangul = (letters.match(/[\u1100-\u11FF\uAC00-\uD7AF]/g) || []).length;
