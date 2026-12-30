@@ -141,16 +141,18 @@ struct WeChatChatAssistantTests {
         ]
         vm.phase = .completed(ChatIntentAnalysisResult(
             conversationKind: .group,
+            addressedStatus: .likelyToOthers,
+            addressedExplanation: "黄康在引用并回复刘利关于请假的发言，没有 @ 你或你的消息。",
             confidence: .medium,
-            intentSummary: "对方可能想确认下周上线前的测试责任分工。",
-            keySignals: ["提到下周节点", "在群里点名讨论"],
+            intentSummary: "黄康在回应刘利，表示可以先考虑，等休假回来再商量。",
+            keySignals: ["引用刘利的发言", "无 @ 你或右侧消息"],
             uncertainties: ["尚不明确是否涉及外部联调"],
             replySuggestions: [
                 ChatReplySuggestion(
-                    strategy: "直接高效",
-                    tone: "清晰",
-                    replyText: "我这边负责主流程验证，周四前给你结果，你看还有哪块要补充吗？",
-                    rationale: "明确分工并留出对齐口子。"
+                    strategy: "顺手附和",
+                    tone: "轻松",
+                    replyText: "好呀，等回来再一起对细节～",
+                    rationale: "通常无需插话；若想参与可轻松附和。"
                 )
             ],
             notices: [
@@ -167,14 +169,21 @@ struct WeChatChatAssistantTests {
             ]
         ))
 
+        vm.isControlsExpanded = false
+        vm.isDetailsExpanded = true
         for scheme in [ColorScheme.light, .dark] {
             let rendered = try renderView(
                 WeChatChatAssistantView(viewModel: vm).colorScheme(scheme),
                 appearance: scheme == .dark ? .darkAqua : .aqua
             )
-            #expect(rendered.size.width >= 520)
-            #expect(rendered.size.height >= 540)
+            #expect(rendered.size.width >= 560)
+            #expect(rendered.size.height >= 580)
         }
+
+        vm.isControlsExpanded = true
+        let expandedRendered = try renderView(WeChatChatAssistantView(viewModel: vm), appearance: .aqua)
+        #expect(expandedRendered.size.width >= 560)
+        #expect(expandedRendered.size.height >= 580)
 
         vm.phase = .failed(
             message: WeChatChatAnalysisSupport.ocrFailedCopy,
@@ -182,7 +191,7 @@ struct WeChatChatAssistantTests {
             showsOpenSettings: false
         )
         let failedImage = try renderView(WeChatChatAssistantView(viewModel: vm), appearance: .aqua)
-        #expect(failedImage.size.width >= 520)
+        #expect(failedImage.size.width >= 560)
     }
 
     @Test
@@ -200,8 +209,8 @@ struct WeChatChatAssistantTests {
         #expect(panel.collectionBehavior.contains(.canJoinAllSpaces))
         #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
         #expect(panel.canBecomeKey)
-        #expect(panel.frame.width >= 520)
-        #expect(panel.frame.height >= 540)
+        #expect(panel.frame.width >= 560)
+        #expect(panel.frame.height >= 580)
     }
 
     private func renderView<V: View>(_ view: V, appearance: NSAppearance.Name) throws -> NSImage {

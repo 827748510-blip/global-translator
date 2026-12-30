@@ -3,6 +3,7 @@ import Foundation
 
 public enum WeChatBubbleTone: String, Codable, Equatable, Sendable {
     case greenMe
+    case blueMe
     case neutral
     case unknown
 }
@@ -12,21 +13,25 @@ public struct WeChatOCRPageInput: Sendable {
     public let imageSize: CGSize
     public let observations: [VisionTextObservation]
     public let ocrFailed: Bool
-    /// Optional tone hint keyed by the index in `observations` (after reading order) or normalized box matching.
+    /// Optional tone hint keyed by normalized box matching.
     public let bubbleToneSampler: (@Sendable (CGRect) -> WeChatBubbleTone)?
+    /// Optional ink luminance contrast sampler (`0...1`) for filtering faint background watermarks.
+    public let inkContrastSampler: (@Sendable (CGRect) -> Float)?
 
     public init(
         screenshotIndex: Int,
         imageSize: CGSize,
         observations: [VisionTextObservation],
         ocrFailed: Bool = false,
-        bubbleToneSampler: (@Sendable (CGRect) -> WeChatBubbleTone)? = nil
+        bubbleToneSampler: (@Sendable (CGRect) -> WeChatBubbleTone)? = nil,
+        inkContrastSampler: (@Sendable (CGRect) -> Float)? = nil
     ) {
         self.screenshotIndex = screenshotIndex
         self.imageSize = imageSize
         self.observations = observations
         self.ocrFailed = ocrFailed
         self.bubbleToneSampler = bubbleToneSampler
+        self.inkContrastSampler = inkContrastSampler
     }
 }
 
@@ -46,11 +51,23 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
     )
     private static let voiceDurationRegex = try! NSRegularExpression(pattern: #"^(\d{1,3})\s*["”″'']$"#)
     private static let voiceBracketRegex = try! NSRegularExpression(pattern: #"\[语音\]|语音转文字失败|转文字失败"#)
-    private static let atMentionRegex = try! NSRegularExpression(pattern: #"@[^\s@，。,；;：:]{1,16}"#)
+    private static let atMentionRegex = try! NSRegularExpression(pattern: #"(?:^|\s)@[^\s@.，。,；;：:]{1,16}"#)
+    private static let corporateWatermarkRegex = try! NSRegularExpression(pattern: #"^[^\s@]{1,10}@[^\s@.]{2,16}(?:\s+\d{2,8})?$"#)
     private static let digitsOnlyRegex = try! NSRegularExpression(pattern: #"^\d+$"#)
     private static let punctuationOnlyChars = CharacterSet.whitespacesAndNewlines
         .union(.punctuationCharacters)
         .union(.symbols)
+    private static let groupTitleKeywords: [String] = [
+        "小组", "讨论组", "项目组", "工作组", "研发组", "产品组", "运营组", "设计组", "专项组",
+        "群聊", "项目群", "工作群", "交流群", "沟通群", "通知群", "同步群", "对接群",
+        "小分队", "委员会", "团队"
+    ]
+    private static let nonSpeakerLeadInSuffixes: [String] = [
+        "如下", "以下", "说明", "提示", "注意", "备注", "总结", "步骤", "原因",
+        "清单", "安排", "通知", "公告", "例如", "比如", "包括", "详情", "内容",
+        "链接", "密码", "验证码", "账号", "地址", "电话", "时间", "地点"
+    ]
+    private static let sentencePunctuationChars: Set<Character> = ["。", "！", "？", "!", "?", "，", ","]
 
     private static let navNoiseTokens: Set<String> = [
         "<", "〈", "‹", "←", "返回", "...", "…", "•••", "···", "+", "更多"
@@ -69,7 +86,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             recognitionLanguages: ScreenshotTranslateSupport.recognitionLanguages
         ),
         maximumDimension: Int = 2_560,
-        lowConfidenceThreshold: Float = 0.60
+        lowConfidenceThreshold: Float = 0.42
     ) {
         self.recognizer = recognizer
         self.maximumDimension = max(256, maximumDimension)
@@ -102,6 +119,9 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
                     ocrFailed: false,
                     bubbleToneSampler: { normalizedBox in
                         Self.sampleBubbleTone(in: sendable.image, normalizedBox: normalizedBox)
+                    },
+                    inkContrastSampler: { normalizedBox in
+                        Self.sampleInkContrast(in: sendable.image, normalizedBox: normalizedBox)
                     }
                 ))
             } catch is CancellationError {
@@ -124,7 +144,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
 
     public static func buildContext(
         from pages: [WeChatOCRPageInput],
-        lowConfidenceThreshold: Float = 0.60
+        lowConfidenceThreshold: Float = 0.42
     ) throws -> ChatConversationContext {
         guard !pages.isEmpty else {
             throw WeChatChatAnalysisError.noScreenshots
@@ -188,7 +208,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             }
 
             let isLowQuality = parsed.averageConfidence < lowConfidenceThreshold
-                || parsed.lowConfidenceRatio >= 0.40
+                || parsed.lowConfidenceRatio >= 0.50
             if isLowQuality {
                 lowConfidenceIndices.append(page.screenshotIndex)
             }
@@ -312,6 +332,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         let bytes = data.assumingMemoryBound(to: UInt8.self)
         let totalPixels = sampleSide * sampleSide
         var greenHits = 0
+        var blueHits = 0
         var validSamples = 0
         for index in 0..<totalPixels {
             let offset = index * 4
@@ -324,11 +345,60 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             // WeChat Light bubble (#95EC69) and Dark bubble (#2B9E5B / #3EB575).
             if g > r + 0.08 && g > b + 0.08 && g > 0.35 {
                 greenHits += 1
+            } else if b > r + 0.08 && b >= g - 0.02 && b > 0.45 {
+                // Enterprise WeChat / Lark / DingTalk light-blue self bubble.
+                blueHits += 1
             }
         }
         guard validSamples > 0 else { return .unknown }
-        let ratio = Float(greenHits) / Float(validSamples)
-        return ratio >= 0.22 ? .greenMe : .neutral
+        if Float(greenHits) / Float(validSamples) >= 0.22 {
+            return .greenMe
+        }
+        if Float(blueHits) / Float(validSamples) >= 0.22 {
+            return .blueMe
+        }
+        return .neutral
+    }
+
+    public static func sampleInkContrast(in image: CGImage, normalizedBox: CGRect) -> Float {
+        guard image.width >= 16, image.height >= 16 else { return 1.0 }
+        let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let clamped = normalizedBox.standardized.intersection(unit)
+        guard !clamped.isNull, !clamped.isEmpty else { return 1.0 }
+
+        let expanded = clamped.insetBy(dx: -0.004, dy: -0.004).intersection(unit)
+        let pixelRect = CGRect(
+            x: expanded.minX * CGFloat(image.width),
+            y: expanded.minY * CGFloat(image.height),
+            width: expanded.width * CGFloat(image.width),
+            height: expanded.height * CGFloat(image.height)
+        )
+        guard let cropped = CGImageUtilities.crop(image, rectInLowerLeftPixels: pixelRect) else {
+            return 1.0
+        }
+
+        let width = 24
+        let height = 12
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return 1.0 }
+        context.interpolationQuality = .low
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let data = context.data else { return 1.0 }
+
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        var samples = Array(UnsafeBufferPointer(start: bytes, count: width * height))
+        samples.sort()
+        guard samples.count >= 10 else { return 1.0 }
+        let p05 = samples[Int(Double(samples.count - 1) * 0.05)]
+        let p95 = samples[Int(Double(samples.count - 1) * 0.95)]
+        return Float(Int(p95) - Int(p05)) / 255.0
     }
 
     // MARK: - Private helpers
@@ -355,7 +425,8 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             return VisionTextObservation(
                 text: obs.text,
                 boundingBox: mapped,
-                confidence: obs.confidence
+                confidence: obs.confidence,
+                rotationDegrees: obs.rotationDegrees
             )
         }
     }
@@ -374,6 +445,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         var lineCount: Int
         var confidence: Float
         var tone: WeChatBubbleTone
+        var isQuoteBody: Bool = false
     }
 
     private static func parsePage(_ page: WeChatOCRPageInput) -> PageParseOutput {
@@ -388,7 +460,8 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             return VisionTextObservation(
                 text: trimmed,
                 boundingBox: box,
-                confidence: min(max(obs.confidence, 0), 1)
+                confidence: min(max(obs.confidence, 0), 1),
+                rotationDegrees: obs.rotationDegrees
             )
         }
         guard !cleaned.isEmpty else {
@@ -423,6 +496,13 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             bodyObservations.append(obs)
         }
 
+        // Filter tiled diagonal / low-contrast / corporate-pattern background watermarks
+        // BEFORE computing confidence stats or assembling chat bubbles.
+        bodyObservations = filterWatermarks(
+            from: bodyObservations,
+            inkContrastSampler: page.inkContrastSampler
+        )
+
         let navTitle = navCandidates
             .sorted { abs($0.boundingBox.midX - 0.5) < abs($1.boundingBox.midX - 0.5) }
             .first?
@@ -433,7 +513,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         let averageConfidence = bodyObservations.isEmpty
             ? cleaned.reduce(Float(0)) { $0 + $1.confidence } / Float(cleaned.count)
             : bodyObservations.reduce(Float(0)) { $0 + $1.confidence } / Float(bodyObservations.count)
-        let lowCount = bodyObservations.filter { $0.confidence < 0.55 }.count
+        let lowCount = bodyObservations.filter { $0.confidence < 0.40 }.count
         let lowRatio = bodyObservations.isEmpty ? 0 : Float(lowCount) / Float(bodyObservations.count)
 
         let blocks = assembleChatBlocks(
@@ -491,6 +571,99 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
                     pendingGroupSender = text
                     index += 1
                     continue
+                }
+            }
+
+            // Quote-reply block (header-only line + quoted body + reply, or inline quote + reply).
+            if let quoteHeader = parseQuoteHeader(from: text) {
+                if quoteHeader.inlineBody.isEmpty, index + 2 < blocks.count {
+                    let quotedBlock = blocks[index + 1]
+                    let replyBlock = blocks[index + 2]
+                    let quoteGap = block.box.minY - quotedBlock.box.maxY
+                    let replyGap = quotedBlock.box.minY - replyBlock.box.maxY
+                    let replyLineH = replyBlock.box.height / CGFloat(max(1, replyBlock.lineCount))
+                    let sameSide = resolveSpeakerRole(for: block) == resolveSpeakerRole(for: replyBlock)
+                    let validBodies = !isTimestampText(quotedBlock.text)
+                        && !isSystemMessageText(quotedBlock.text)
+                        && !isTimestampText(replyBlock.text)
+                        && !isSystemMessageText(replyBlock.text)
+                        && parseQuoteHeader(from: replyBlock.text) == nil
+                    let aligned = abs(block.box.minX - quotedBlock.box.minX) <= 0.06
+                    let sizeOrStyleMatch = block.box.height <= replyLineH * 1.02
+                        || isWeComStyleNickname(quoteHeader.speaker)
+                        || pendingGroupSender != nil
+
+                    if sameSide
+                        && validBodies
+                        && quoteGap >= -0.01 && quoteGap <= max(0.055, block.box.height * 1.3)
+                        && replyGap >= -0.01 && replyGap <= max(0.085, replyLineH * 1.5)
+                        && aligned
+                        && sizeOrStyleMatch {
+                        let baseRole = resolveSpeakerRole(for: replyBlock)
+                        let finalRole: ChatMessageRole
+                        if case .other = baseRole, let nickname = pendingGroupSender {
+                            finalRole = .groupMember(name: nickname)
+                        } else {
+                            finalRole = baseRole
+                        }
+                        let markers = detectNonTextMarkers(in: replyBlock.text, isSystem: false)
+                        messages.append(ChatMessageSegment(
+                            screenshotIndex: page.screenshotIndex,
+                            role: finalRole,
+                            text: replyBlock.text,
+                            timestampText: pendingTimestamp,
+                            quotedSpeaker: quoteHeader.speaker,
+                            quotedText: quotedBlock.text,
+                            nonTextMarkers: markers,
+                            confidence: (block.confidence + quotedBlock.confidence + replyBlock.confidence) / 3,
+                            normalizedBox: block.box.union(quotedBlock.box).union(replyBlock.box)
+                        ))
+                        pendingGroupSender = nil
+                        pendingTimestamp = nil
+                        index += 3
+                        continue
+                    }
+                } else if !quoteHeader.inlineBody.isEmpty, index + 1 < blocks.count {
+                    let replyBlock = blocks[index + 1]
+                    let replyGap = block.box.minY - replyBlock.box.maxY
+                    let quoteLineH = block.box.height / CGFloat(max(1, block.lineCount))
+                    let replyLineH = replyBlock.box.height / CGFloat(max(1, replyBlock.lineCount))
+                    let sameSide = resolveSpeakerRole(for: block) == resolveSpeakerRole(for: replyBlock)
+                    let validReply = !isTimestampText(replyBlock.text)
+                        && !isSystemMessageText(replyBlock.text)
+                        && parseQuoteHeader(from: replyBlock.text) == nil
+                    let sizeOrStyleMatch = quoteLineH < replyLineH * 0.92
+                        || (isWeComStyleNickname(quoteHeader.speaker) && quoteLineH <= replyLineH * 1.0)
+                        || pendingGroupSender != nil
+
+                    if sameSide
+                        && validReply
+                        && replyGap >= -0.01 && replyGap <= max(0.075, replyLineH * 1.4)
+                        && sizeOrStyleMatch {
+                        let baseRole = resolveSpeakerRole(for: replyBlock)
+                        let finalRole: ChatMessageRole
+                        if case .other = baseRole, let nickname = pendingGroupSender {
+                            finalRole = .groupMember(name: nickname)
+                        } else {
+                            finalRole = baseRole
+                        }
+                        let markers = detectNonTextMarkers(in: replyBlock.text, isSystem: false)
+                        messages.append(ChatMessageSegment(
+                            screenshotIndex: page.screenshotIndex,
+                            role: finalRole,
+                            text: replyBlock.text,
+                            timestampText: pendingTimestamp,
+                            quotedSpeaker: quoteHeader.speaker,
+                            quotedText: quoteHeader.inlineBody,
+                            nonTextMarkers: markers,
+                            confidence: (block.confidence + replyBlock.confidence) / 2,
+                            normalizedBox: block.box.union(replyBlock.box)
+                        ))
+                        pendingGroupSender = nil
+                        pendingTimestamp = nil
+                        index += 2
+                        continue
+                    }
                 }
             }
 
@@ -586,7 +759,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         flushLine()
 
         // Step 2: merge tightly wrapped lines inside the same bubble, avoiding
-        // merging a group-chat nickname line or separate timestamps/bubbles.
+        // merging a group-chat nickname line, quote headers/bodies, or separate timestamps/bubbles.
         var merged: [TextBlock] = []
         for candidate in lineBlocks {
             guard let lastIndex = merged.indices.last else {
@@ -607,11 +780,21 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             let toneCompatible = prev.tone == .unknown || candidate.tone == .unknown || prev.tone == candidate.tone
             let prevNotMeta = !isTimestampText(prev.text) && !isSystemMessageText(prev.text) && !isVoiceOrMarkerOnly(prev.text)
             let candNotMeta = !isTimestampText(candidate.text) && !isSystemMessageText(candidate.text) && !isVoiceOrMarkerOnly(candidate.text)
+
+            let prevQuoteHeader = parseQuoteHeader(from: prev.text)
+            let candQuoteHeader = parseQuoteHeader(from: candidate.text)
+            let isCandQuoteHeader = candQuoteHeader != nil
+            let isPrevHeaderOnlyQuote = prevQuoteHeader?.inlineBody.isEmpty == true
+            let breaksAfterQuoteBody = prev.isQuoteBody && (candH > prevLineH * 1.08 || candidate.box.minX < prev.box.minX - 0.008)
             let looksLikeNicknameAbove = prev.lineCount == 1
-                && prev.text.count <= 16
+                && !isSelfTone(prev.tone)
                 && prev.box.minX <= 0.30
-                && prev.box.height < candH * 0.88
                 && !isCentered(prev.box)
+                && prev.text.count <= 48
+                && !endsWithSentenceOrColon(prev.text)
+                && (prev.box.height < candH * 0.88
+                    || (isWeComStyleNickname(prev.text) && prev.box.height <= candH * 1.05)
+                    || isCandQuoteHeader)
 
             if heightSimilar
                 && tightGap
@@ -619,31 +802,107 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
                 && toneCompatible
                 && prevNotMeta
                 && candNotMeta
-                && !looksLikeNicknameAbove {
+                && !looksLikeNicknameAbove
+                && !isCandQuoteHeader
+                && !isPrevHeaderOnlyQuote
+                && !breaksAfterQuoteBody {
                 let totalLines = prev.lineCount + candidate.lineCount
                 let combinedConf = (prev.confidence * Float(prev.lineCount) + candidate.confidence * Float(candidate.lineCount))
                     / Float(totalLines)
                 let combinedBox = prev.box.union(candidate.box)
-                let resolvedTone = prev.tone == .greenMe || candidate.tone == .greenMe
-                    ? .greenMe
+                let resolvedTone = isSelfTone(prev.tone) || isSelfTone(candidate.tone)
+                    ? (prev.tone == .blueMe || candidate.tone == .blueMe ? .blueMe : .greenMe)
                     : (prev.tone == .unknown ? candidate.tone : prev.tone)
                 merged[lastIndex] = TextBlock(
                     text: joinInlineText(prev.text, candidate.text),
                     box: combinedBox,
                     lineCount: totalLines,
                     confidence: combinedConf,
-                    tone: resolvedTone
+                    tone: resolvedTone,
+                    isQuoteBody: prev.isQuoteBody
                 )
             } else {
-                merged.append(candidate)
+                var nextBlock = candidate
+                let sameSide = resolveSpeakerRole(for: prev) == resolveSpeakerRole(for: candidate)
+                if isPrevHeaderOnlyQuote && sameSide && verticalGap >= -0.01 && verticalGap <= max(0.055, prevLineH * 1.3) {
+                    nextBlock.isQuoteBody = true
+                }
+                merged.append(nextBlock)
             }
         }
         return merged
     }
 
+    private static func isSelfTone(_ tone: WeChatBubbleTone) -> Bool {
+        tone == .greenMe || tone == .blueMe
+    }
+
+    private static func filterWatermarks(
+        from observations: [VisionTextObservation],
+        inkContrastSampler: (@Sendable (CGRect) -> Float)?
+    ) -> [VisionTextObservation] {
+        guard !observations.isEmpty else { return observations }
+
+        // Layer 1: remove tilted observations (e.g. diagonal corporate screen watermarks).
+        let horizontal = observations.filter { obs in
+            guard let angle = obs.rotationDegrees else { return true }
+            return abs(angle) < 5.5
+        }
+        var filtered = horizontal.isEmpty ? observations : horizontal
+
+        // Layer 2: remove very faint low-contrast text (background watermarks blended into canvas).
+        if let inkContrastSampler {
+            let highContrast = filtered.filter { obs in
+                let contrast = inkContrastSampler(obs.boundingBox)
+                if contrast < 0.14 { return false }
+                if contrast < 0.20 && obs.confidence < 0.65 { return false }
+                return true
+            }
+            if !highContrast.isEmpty {
+                filtered = highContrast
+            }
+        }
+
+        // Layer 3: remove corporate watermark format (`姓名@公司 1234`) and scattered repeated low-confidence echoes.
+        var frequency: [String: Int] = [:]
+        var minMinXByText: [String: CGFloat] = [:]
+        var maxMinXByText: [String: CGFloat] = [:]
+        for obs in filtered {
+            let key = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            frequency[key, default: 0] += 1
+            let x = obs.boundingBox.minX
+            if let existingMin = minMinXByText[key] {
+                minMinXByText[key] = min(existingMin, x)
+            } else {
+                minMinXByText[key] = x
+            }
+            if let existingMax = maxMinXByText[key] {
+                maxMinXByText[key] = max(existingMax, x)
+            } else {
+                maxMinXByText[key] = x
+            }
+        }
+        let withoutPatternNoise = filtered.filter { obs in
+            let text = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if matches(regex: corporateWatermarkRegex, in: text) {
+                return false
+            }
+            let count = frequency[text] ?? 0
+            let xSpread = (maxMinXByText[text] ?? 0) - (minMinXByText[text] ?? 0)
+            if count >= 2 && text.count <= 24 && xSpread >= 0.12 && obs.confidence < 0.65 {
+                return false
+            }
+            if count >= 3 && text.count <= 24 && obs.confidence < 0.40 {
+                return false
+            }
+            return true
+        }
+        return withoutPatternNoise.isEmpty ? filtered : withoutPatternNoise
+    }
+
     private static func resolveSpeakerRole(for block: TextBlock) -> ChatMessageRole {
         let box = block.box
-        if block.tone == .greenMe && box.maxX >= 0.55 {
+        if isSelfTone(block.tone) && box.maxX >= 0.55 {
             return .me
         }
         let leftMargin = box.minX
@@ -654,7 +913,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         }
         if (leftMargin + 0.05 < rightMargin && box.midX < 0.52)
             || box.minX <= 0.28 {
-            if block.tone == .greenMe {
+            if isSelfTone(block.tone) {
                 return .me
             }
             return .other
@@ -671,43 +930,107 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         isGroupByTitle: Bool
     ) -> Bool {
         guard candidate.lineCount == 1,
-              candidate.tone != .greenMe,
-              next.tone != .greenMe,
+              !isSelfTone(candidate.tone),
+              !isSelfTone(next.tone),
               !isCentered(candidate.box),
               candidate.box.minX <= 0.30,
-              candidate.box.width <= 0.42,
-              next.box.minX <= 0.32 else {
+              candidate.box.width <= 0.85,
+              next.box.minX <= 0.36 else {
             return false
         }
         let text = candidate.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 20,
+        guard !text.isEmpty, text.count <= 48,
               !isTimestampText(text),
               !isSystemMessageText(text),
-              !isVoiceOrMarkerOnly(text) else {
-            return false
-        }
-        let verticalGap = candidate.box.minY - next.box.maxY
-        guard verticalGap >= -0.005, verticalGap <= 0.055 else {
+              !isVoiceOrMarkerOnly(text),
+              !endsWithSentenceOrColon(text) else {
             return false
         }
         let nextLineHeight = next.box.height / CGFloat(max(1, next.lineCount))
-        let horizontalClose = abs(candidate.box.minX - next.box.minX) <= 0.06
+        let verticalGap = candidate.box.minY - next.box.maxY
+        guard verticalGap >= -0.005, verticalGap <= max(0.065, nextLineHeight * 1.3) else {
+            return false
+        }
+        let horizontalClose = abs(candidate.box.minX - next.box.minX) <= 0.08
         guard horizontalClose else { return false }
+        if parseQuoteHeader(from: next.text) != nil {
+            return candidate.box.height <= nextLineHeight * 1.12
+        }
         if isGroupByTitle {
+            return candidate.box.height <= nextLineHeight * 0.98
+        }
+        if isWeComStyleNickname(text) {
             return candidate.box.height <= nextLineHeight * 0.96
         }
-        // Without a `(N)` group title, require the nickname label to be noticeably smaller
-        // than the bubble text so normal consecutive lines aren't misread as nicknames.
-        return candidate.box.height < nextLineHeight * 0.85
+        return candidate.box.height < nextLineHeight * 0.92
+    }
+
+    private static func isWeComStyleNickname(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 48,
+              !isTimestampText(trimmed),
+              !isSystemMessageText(trimmed),
+              !isVoiceOrMarkerOnly(trimmed),
+              !endsWithSentenceOrColon(trimmed) else {
+            return false
+        }
+        let hasOpenParen = trimmed.contains("(") || trimmed.contains("（")
+        let hasCloseParen = trimmed.contains(")") || trimmed.contains("）")
+        return hasOpenParen && hasCloseParen
+    }
+
+    private static func endsWithSentenceOrColon(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        return sentencePunctuationChars.contains(last) || last == ":" || last == "："
+    }
+
+    private static func parseQuoteHeader(from text: String) -> (speaker: String, inlineBody: String)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // Split on the first top-level colon outside parentheses so times inside
+        // WeCom nicknames like `刘利 (图图 (12.25/14:00-12.31/18:30 请假)):` stay intact.
+        var depth = 0
+        var colonIndex: String.Index?
+        for idx in trimmed.indices {
+            let ch = trimmed[idx]
+            if ch == "(" || ch == "（" {
+                depth += 1
+            } else if ch == ")" || ch == "）" {
+                depth = max(0, depth - 1)
+            } else if depth == 0 && (ch == ":" || ch == "：") {
+                colonIndex = idx
+                break
+            }
+        }
+        guard let colonIndex else { return nil }
+        let speaker = trimmed[..<colonIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterColon = trimmed.index(after: colonIndex)
+        let inlineBody = trimmed[afterColon...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !speaker.isEmpty, speaker.count <= 48,
+              !speaker.hasPrefix("["),
+              !speaker.lowercased().hasPrefix("http"),
+              !isTimestampText(speaker),
+              !isSystemMessageText(speaker),
+              !isVoiceOrMarkerOnly(speaker),
+              !speaker.contains(where: { sentencePunctuationChars.contains($0) }),
+              !nonSpeakerLeadInSuffixes.contains(where: { speaker.hasSuffix($0) }) else {
+            return nil
+        }
+        let hasParens = speaker.contains("(") || speaker.contains(")") || speaker.contains("（") || speaker.contains("）")
+        if speaker.count > 16 && !hasParens && speaker.contains(" ") {
+            return nil
+        }
+        return (speaker: speaker, inlineBody: inlineBody)
     }
 
     private static func isUsefulTitleCandidate(_ obs: VisionTextObservation) -> Bool {
         let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 32 else { return false }
+        guard trimmed.count >= 2, trimmed.count <= 32 else { return false }
         if navNoiseTokens.contains(trimmed) { return false }
         if matches(regex: digitsOnlyRegex, in: trimmed) { return false }
-        // Ignore far-left back button or far-right menu icon.
-        return obs.boundingBox.midX >= 0.18 && obs.boundingBox.midX <= 0.82
+        if isTimestampText(trimmed) { return false }
+        // Support both centered mobile titles and left-aligned desktop WeCom titles.
+        return obs.boundingBox.midX >= 0.08 && obs.boundingBox.midX <= 0.85
     }
 
     private static func isInputChrome(_ text: String) -> Bool {
@@ -718,11 +1041,19 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
     }
 
     private static func isCentered(_ box: CGRect) -> Bool {
-        box.midX >= 0.25 && box.midX <= 0.75 && box.width <= 0.65
+        let leftMargin = box.minX
+        let rightMargin = 1.0 - box.maxX
+        return box.width <= 0.65
+            && box.midX >= 0.35
+            && box.midX <= 0.65
+            && abs(leftMargin - rightMargin) <= 0.16
     }
 
     private static func matchesGroupTitle(_ title: String) -> Bool {
-        matches(regex: groupTitleRegex, in: title)
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if matches(regex: groupTitleRegex, in: trimmed) { return true }
+        if groupTitleKeywords.contains(where: { trimmed.contains($0) }) { return true }
+        return trimmed.count >= 3 && trimmed.hasSuffix("群")
     }
 
     private static func isTimestampText(_ text: String) -> Bool {
@@ -792,7 +1123,10 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
     ) -> ChatConversationKind {
         if isGroupByTitle { return .group }
         let groupMembers = Set(messages.compactMap { msg -> String? in
-            if case .groupMember(let name) = msg.role { return name }
+            if case .groupMember(let name) = msg.role {
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
             return nil
         })
         if !groupMembers.isEmpty { return .group }
@@ -804,7 +1138,18 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
                 mentions.insert(ns.substring(with: match.range))
             }
         }
-        if mentions.count >= 2 { return .group }
+        if mentions.count >= 1 { return .group }
+        var distinctNames = groupMembers
+        for msg in messages {
+            if let quoted = msg.quotedSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !quoted.isEmpty {
+                distinctNames.insert(quoted)
+            }
+        }
+        if distinctNames.count >= 2 { return .group }
+        let hasOtherQuoteWithoutMe = messages.contains { $0.role == .other && $0.quotedSpeaker != nil }
+            && !messages.contains { $0.role == .me }
+        if hasOtherQuoteWithoutMe { return .unknown }
         if messages.contains(where: { $0.role == .other || $0.role == .me }) {
             return .direct
         }
@@ -883,7 +1228,17 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
                     body += " \(markerText)"
                 }
             }
-            lines.append("\(msg.role.displayLabel)：\(body)")
+            if let quotedSpeaker = msg.quotedSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !quotedSpeaker.isEmpty {
+                let quoteBody = msg.quotedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !quoteBody.isEmpty {
+                    lines.append("\(msg.role.displayLabel) [引用 \(quotedSpeaker)：「\(quoteBody)」]：\(body)")
+                } else {
+                    lines.append("\(msg.role.displayLabel) [引用 \(quotedSpeaker)]：\(body)")
+                }
+            } else {
+                lines.append("\(msg.role.displayLabel)：\(body)")
+            }
         }
         return lines.joined(separator: "\n")
     }

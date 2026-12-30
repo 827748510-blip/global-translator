@@ -48,8 +48,8 @@ final class WeChatChatAssistantPanel: NSPanel {
 
 @MainActor
 public final class WeChatChatAssistantWindowController: NSObject, WeChatChatAssistantPresenting, NSWindowDelegate {
-    private static let defaultSize = CGSize(width: 620, height: 740)
-    private static let minimumSize = NSSize(width: 520, height: 560)
+    private static let defaultSize = CGSize(width: 660, height: 760)
+    private static let minimumSize = NSSize(width: 560, height: 580)
     private static let screenMargin: CGFloat = 24
 
     private var panel: WeChatChatAssistantPanel?

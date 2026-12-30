@@ -14,11 +14,18 @@ public struct VisionTextObservation: Codable, Equatable, Sendable {
     public let text: String
     public let boundingBox: CGRect
     public let confidence: Float
+    public let rotationDegrees: Float?
 
-    public init(text: String, boundingBox: CGRect, confidence: Float) {
+    public init(
+        text: String,
+        boundingBox: CGRect,
+        confidence: Float,
+        rotationDegrees: Float? = nil
+    ) {
         self.text = text
         self.boundingBox = boundingBox
         self.confidence = confidence
+        self.rotationDegrees = rotationDegrees
     }
 }
 
@@ -77,7 +84,12 @@ public final class VisionOCRService: VisionOCRProviding, @unchecked Sendable {
             let box = observation.boundingBox.standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
             guard !text.isEmpty, !box.isNull, !box.isEmpty, observation.confidence >= 0,
                   seen.insert(text + "|\(box.minX)|\(box.minY)|\(box.width)|\(box.height)").inserted else { return nil }
-            return VisionTextObservation(text: text, boundingBox: box, confidence: min(max(observation.confidence, 0), 1))
+            return VisionTextObservation(
+                text: text,
+                boundingBox: box,
+                confidence: min(max(observation.confidence, 0), 1),
+                rotationDegrees: observation.rotationDegrees
+            )
         }
         var eligible: [VisionTextObservation] = []
         var other: [VisionTextObservation] = []
@@ -323,7 +335,8 @@ public final class VisionFrameworkRecognizer: VisionTextRecognizing, @unchecked 
                 return VisionTextObservation(
                     text: candidate.string,
                     boundingBox: observation.boundingBox,
-                    confidence: candidate.confidence
+                    confidence: candidate.confidence,
+                    rotationDegrees: Self.rotationDegrees(for: observation, imageWidth: image.width, imageHeight: image.height)
                 )
             }
         }
@@ -358,6 +371,17 @@ public final class VisionFrameworkRecognizer: VisionTextRecognizing, @unchecked 
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         try handler.perform([request])
         return output
+    }
+
+    private static func rotationDegrees(
+        for observation: VNRecognizedTextObservation,
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> Float? {
+        let dx = (observation.topRight.x - observation.topLeft.x) * CGFloat(max(1, imageWidth))
+        let dy = (observation.topRight.y - observation.topLeft.y) * CGFloat(max(1, imageHeight))
+        guard abs(dx) > 0.5 || abs(dy) > 0.5 else { return nil }
+        return Float(atan2(dy, dx) * 180.0 / .pi)
     }
 }
 

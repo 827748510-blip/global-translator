@@ -13,26 +13,33 @@ public enum WeChatChatAnalysisInstructions {
            - 上下文过少、只有单方发言或缺少前情；
            - 多人对话（群聊）中不确定发言针对谁；
            - 截图模糊、部分识别失败或存在未转文字的语音/表情包/图片。
-        4. 如果记录中出现 [手机号1]、[银行卡号1]、[已隐藏] 等脱敏占位符，绝不要猜测或编造真实信息，也不要在回复建议里引导用户泄露密码、验证码或密钥。
-        5. 请全部使用自然、得体的简体中文（若原对话是英文或中英混杂，可在回复文本中贴合原对话语言习惯）。
+        4. 对话对象判断规则（极关键）：
+           - 只有标签为“我：”的右侧消息才是用户本人；“对方：”和具名群成员（如“黄康：”“刘利：”）均是其他人。
+           - 在多人对话（群聊）中，若成员 A 引用/回复了成员 B（例如出现 `[引用 刘利: ...]`），或两位其他成员在对话且记录中没有“我：”也没有“@我”（除非 userBackgroundNote 明确说明用户就是那位成员），必须将 addressedStatus 设为 "likelyToOthers"，并在 addressedExplanation 与 intentSummary 中写清“是谁在回应谁”，严禁代入被引用同事的身份，也严禁假定对方是在跟用户说话。
+           - 若 addressedStatus 为 "likelyToOthers"，仍需提供 2～3 条可直接复制发送的可选回复，分别覆盖不同立场（例如：“若你就是被回应的人（可直接回）”“若想顺手附和（旁观视角）”“不确定是否在找你（稳妥确认）”）；绝不要把“无需回复”之类元说明写进 replyText，而应把“通常无需插话”放进 rationale 与 addressedExplanation。
+           - 群内通知或面向所有人的开放式提问设为 "groupBroadcast"；一对一私聊或明确回复“我：”/“@我”的消息设为 "likelyToUser"；实在无法判断时设为 "uncertain"。
+        5. 如果记录中出现 [手机号1]、[银行卡号1]、[已隐藏] 等脱敏占位符，绝不要猜测或编造真实信息，也不要在回复建议里引导用户泄露密码、验证码或密钥。
+        6. 请全部使用自然、得体的简体中文（若原对话是英文或中英混杂，可在回复文本中贴合原对话语言习惯）。
 
-        输出格式要求（严格遵守）：
+        输出格式要求（严格遵守，务必简洁易读）：
         仅返回一个合法的 JSON 对象，不要包含 Markdown 代码块、解释性前言或多余字段，结构如下：
         {
+          "addressedStatus": "likelyToUser" | "likelyToOthers" | "groupBroadcast" | "uncertain",
+          "addressedExplanation": "一句话说明为什么判断是在对你/对别人/对大家说话（不超过 42 字）",
           "confidence": "high" | "medium" | "low",
-          "intentSummary": "对对方可能意图的谨慎概括（1～3句）",
-          "keySignals": ["从对话中观察到的具体线索1", "线索2"],
-          "uncertainties": ["目前无法确定或缺失的信息1"],
+          "intentSummary": "1～2 句精炼大白话概括对方可能意图（不超过 80 字）",
+          "keySignals": ["2～3 条简短线索，每条不超过 25 字"],
+          "uncertainties": ["最多 2～3 条真正缺失的关键信息，每条不超过 30 字；没有明显缺口则留空数组"],
           "replySuggestions": [
             {
               "strategy": "策略名称（如：温和共情 / 直接高效 / 礼貌委婉 / 稳妥确认）",
               "tone": "语气标签（如：温和 / 简洁 / 专业 / 轻松）",
               "replyText": "可直接复制发送的回复正文",
-              "rationale": "简短说明这样回的好处与适用前提"
+              "rationale": "一句话说明适用场景或好处（不超过 28 字）"
             }
           ]
         }
-        请提供 3 到 4 条不同语气或策略的回复建议，确保每条都贴合当前聊天语境、可以直接使用。
+        请提供 3 条不同语气或策略的回复建议，确保简洁自然、可以直接发送，绝不堆砌废话。
         """
     }
 
@@ -101,12 +108,21 @@ public enum WeChatChatAnalysisParser {
         }
 
         if let parsed = parseJSONPayload(from: cleaned) {
-            let cappedConfidence = applyConfidenceCaps(parsed.confidence, notices: baseNotices)
+            let resolvedAddressedStatus = parsed.addressedStatus
+                ?? (conversationKind == .direct ? .likelyToUser : .uncertain)
+            let cappedConfidence = applyConfidenceCaps(
+                parsed.confidence,
+                notices: baseNotices,
+                conversationKind: conversationKind,
+                addressedStatus: resolvedAddressedStatus
+            )
             var uncertainties = parsed.uncertainties
             appendImplicitUncertaintiesIfNeeded(into: &uncertainties, notices: baseNotices)
             return ChatIntentAnalysisResult(
                 disclaimer: WeChatChatAnalysisSupport.referenceDisclaimer,
                 conversationKind: conversationKind,
+                addressedStatus: resolvedAddressedStatus,
+                addressedExplanation: parsed.addressedExplanation,
                 confidence: cappedConfidence,
                 intentSummary: parsed.intentSummary,
                 keySignals: parsed.keySignals,
@@ -129,6 +145,8 @@ public enum WeChatChatAnalysisParser {
     }
 
     private struct ParsedPayload {
+        let addressedStatus: ChatAddresseeStatus?
+        let addressedExplanation: String?
         let confidence: IntentConfidence
         let intentSummary: String
         let keySignals: [String]
@@ -189,6 +207,15 @@ public enum WeChatChatAnalysisParser {
         let intentSummary = summaryRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !intentSummary.isEmpty else { return nil }
 
+        let addressedRaw = firstString(in: dict, keys: ["addressedStatus", "addressed_status", "addressedTo", "addressed_to"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let addressedStatus = mapAddresseeStatus(addressedRaw)
+        let addressedExplanationRaw = firstString(
+            in: dict,
+            keys: ["addressedExplanation", "addressed_explanation", "addresseeReason", "addressee_reason"]
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let addressedExplanation = (addressedExplanationRaw?.isEmpty == false) ? addressedExplanationRaw : nil
+
         let confidenceRaw = firstString(in: dict, keys: ["confidence", "certainty"])?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -230,12 +257,32 @@ public enum WeChatChatAnalysisParser {
         guard !suggestions.isEmpty else { return nil }
 
         return ParsedPayload(
+            addressedStatus: addressedStatus,
+            addressedExplanation: addressedExplanation,
             confidence: confidence,
             intentSummary: intentSummary,
             keySignals: keySignals,
             uncertainties: uncertainties,
             replySuggestions: suggestions
         )
+    }
+
+    private static func mapAddresseeStatus(_ raw: String?) -> ChatAddresseeStatus? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let lower = raw.lowercased()
+        if lower == "likelytouser" || lower == "likely_to_user" || lower.contains("对你说") {
+            return .likelyToUser
+        }
+        if lower == "likelytoothers" || lower == "likely_to_others" || lower.contains("不是对你") || lower.contains("他人") {
+            return .likelyToOthers
+        }
+        if lower == "groupbroadcast" || lower == "group_broadcast" || lower.contains("面向大家") || lower.contains("群内") {
+            return .groupBroadcast
+        }
+        if lower == "uncertain" || lower.contains("待确认") || lower.contains("不确定") {
+            return .uncertain
+        }
+        return nil
     }
 
     private static func mapConfidence(_ raw: String?) -> IntentConfidence {
@@ -356,6 +403,8 @@ public enum WeChatChatAnalysisParser {
         return ChatIntentAnalysisResult(
             disclaimer: WeChatChatAnalysisSupport.referenceDisclaimer,
             conversationKind: conversationKind,
+            addressedStatus: conversationKind == .direct ? .likelyToUser : .uncertain,
+            addressedExplanation: nil,
             confidence: .low,
             intentSummary: resolvedSummary,
             keySignals: [],
@@ -380,13 +429,18 @@ public enum WeChatChatAnalysisParser {
 
     private static func applyConfidenceCaps(
         _ raw: IntentConfidence,
-        notices: [ChatQualityNotice]
+        notices: [ChatQualityNotice],
+        conversationKind: ChatConversationKind,
+        addressedStatus: ChatAddresseeStatus
     ) -> IntentConfidence {
         var result = raw
         if notices.contains(where: { $0.kind == .insufficientContext }) {
             result = result.capped(at: .low)
         }
         if notices.contains(where: { $0.kind == .partialOCRFailure || $0.kind == .lowOCRQuality }) {
+            result = result.capped(at: .medium)
+        }
+        if conversationKind == .group && addressedStatus == .uncertain {
             result = result.capped(at: .medium)
         }
         return result

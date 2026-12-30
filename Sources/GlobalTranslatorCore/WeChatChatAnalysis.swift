@@ -76,6 +76,26 @@ public enum ChatConversationKind: String, Codable, Equatable, Sendable {
     }
 }
 
+public enum ChatAddresseeStatus: String, Codable, Equatable, Sendable {
+    case likelyToUser
+    case likelyToOthers
+    case groupBroadcast
+    case uncertain
+
+    public var displayTitle: String {
+        switch self {
+        case .likelyToUser:
+            return "大概率在对你说"
+        case .likelyToOthers:
+            return "可能不是在对你说"
+        case .groupBroadcast:
+            return "群内面向大家"
+        case .uncertain:
+            return "暂不确定是否在对你说"
+        }
+    }
+}
+
 public enum ChatMessageRole: Codable, Equatable, Sendable, Hashable {
     case other
     case me
@@ -248,6 +268,8 @@ public struct ChatMessageSegment: Identifiable, Codable, Equatable, Sendable {
     public let role: ChatMessageRole
     public let text: String
     public let timestampText: String?
+    public let quotedSpeaker: String?
+    public let quotedText: String?
     public let nonTextMarkers: [ChatNonTextMarker]
     public let confidence: Float
     public let normalizedBox: CGRect
@@ -258,6 +280,8 @@ public struct ChatMessageSegment: Identifiable, Codable, Equatable, Sendable {
         role: ChatMessageRole,
         text: String,
         timestampText: String? = nil,
+        quotedSpeaker: String? = nil,
+        quotedText: String? = nil,
         nonTextMarkers: [ChatNonTextMarker] = [],
         confidence: Float = 1.0,
         normalizedBox: CGRect = .zero
@@ -267,13 +291,15 @@ public struct ChatMessageSegment: Identifiable, Codable, Equatable, Sendable {
         self.role = role
         self.text = text
         self.timestampText = timestampText
+        self.quotedSpeaker = quotedSpeaker
+        self.quotedText = quotedText
         self.nonTextMarkers = nonTextMarkers
         self.confidence = confidence
         self.normalizedBox = normalizedBox
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, screenshotIndex, role, text, timestampText, nonTextMarkers, confidence, normalizedBox
+        case id, screenshotIndex, role, text, timestampText, quotedSpeaker, quotedText, nonTextMarkers, confidence, normalizedBox
     }
 
     private enum FrameKeys: String, CodingKey {
@@ -287,6 +313,8 @@ public struct ChatMessageSegment: Identifiable, Codable, Equatable, Sendable {
         role = try container.decode(ChatMessageRole.self, forKey: .role)
         text = try container.decode(String.self, forKey: .text)
         timestampText = try container.decodeIfPresent(String.self, forKey: .timestampText)
+        quotedSpeaker = try container.decodeIfPresent(String.self, forKey: .quotedSpeaker)
+        quotedText = try container.decodeIfPresent(String.self, forKey: .quotedText)
         nonTextMarkers = try container.decodeIfPresent([ChatNonTextMarker].self, forKey: .nonTextMarkers) ?? []
         confidence = try container.decode(Float.self, forKey: .confidence)
         let frame = try container.nestedContainer(keyedBy: FrameKeys.self, forKey: .normalizedBox)
@@ -305,6 +333,8 @@ public struct ChatMessageSegment: Identifiable, Codable, Equatable, Sendable {
         try container.encode(role, forKey: .role)
         try container.encode(text, forKey: .text)
         try container.encodeIfPresent(timestampText, forKey: .timestampText)
+        try container.encodeIfPresent(quotedSpeaker, forKey: .quotedSpeaker)
+        try container.encodeIfPresent(quotedText, forKey: .quotedText)
         try container.encode(nonTextMarkers, forKey: .nonTextMarkers)
         try container.encode(confidence, forKey: .confidence)
         var frame = container.nestedContainer(keyedBy: FrameKeys.self, forKey: .normalizedBox)
@@ -462,6 +492,8 @@ public struct ChatReplySuggestion: Identifiable, Codable, Equatable, Sendable {
 public struct ChatIntentAnalysisResult: Codable, Equatable, Sendable {
     public let disclaimer: String
     public let conversationKind: ChatConversationKind
+    public let addressedStatus: ChatAddresseeStatus
+    public let addressedExplanation: String?
     public let confidence: IntentConfidence
     public let intentSummary: String
     public let keySignals: [String]
@@ -473,6 +505,8 @@ public struct ChatIntentAnalysisResult: Codable, Equatable, Sendable {
     public init(
         disclaimer: String = WeChatChatAnalysisSupport.referenceDisclaimer,
         conversationKind: ChatConversationKind,
+        addressedStatus: ChatAddresseeStatus = .uncertain,
+        addressedExplanation: String? = nil,
         confidence: IntentConfidence,
         intentSummary: String,
         keySignals: [String] = [],
@@ -483,6 +517,8 @@ public struct ChatIntentAnalysisResult: Codable, Equatable, Sendable {
     ) {
         self.disclaimer = disclaimer
         self.conversationKind = conversationKind
+        self.addressedStatus = addressedStatus
+        self.addressedExplanation = addressedExplanation
         self.confidence = confidence
         self.intentSummary = intentSummary
         self.keySignals = keySignals
@@ -490,6 +526,27 @@ public struct ChatIntentAnalysisResult: Codable, Equatable, Sendable {
         self.replySuggestions = replySuggestions
         self.notices = notices
         self.usedFallbackFormat = usedFallbackFormat
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case disclaimer, conversationKind, addressedStatus, addressedExplanation
+        case confidence, intentSummary, keySignals, uncertainties
+        case replySuggestions, notices, usedFallbackFormat
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        disclaimer = try container.decode(String.self, forKey: .disclaimer)
+        conversationKind = try container.decode(ChatConversationKind.self, forKey: .conversationKind)
+        addressedStatus = try container.decodeIfPresent(ChatAddresseeStatus.self, forKey: .addressedStatus) ?? .uncertain
+        addressedExplanation = try container.decodeIfPresent(String.self, forKey: .addressedExplanation)
+        confidence = try container.decode(IntentConfidence.self, forKey: .confidence)
+        intentSummary = try container.decode(String.self, forKey: .intentSummary)
+        keySignals = try container.decodeIfPresent([String].self, forKey: .keySignals) ?? []
+        uncertainties = try container.decodeIfPresent([String].self, forKey: .uncertainties) ?? []
+        replySuggestions = try container.decode([ChatReplySuggestion].self, forKey: .replySuggestions)
+        notices = try container.decodeIfPresent([ChatQualityNotice].self, forKey: .notices) ?? []
+        usedFallbackFormat = try container.decodeIfPresent(Bool.self, forKey: .usedFallbackFormat) ?? false
     }
 }
 
