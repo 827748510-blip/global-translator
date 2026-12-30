@@ -185,6 +185,25 @@ struct WeChatChatAssistantTests {
         #expect(failedImage.size.width >= 520)
     }
 
+    @Test
+    func windowControllerConfiguresFloatingNonHidingPanelAndPresents() throws {
+        let controller = WeChatChatAssistantWindowController()
+        let vm = WeChatChatAssistantViewModel(actions: SpyWeChatActions())
+        controller.present(viewModel: vm)
+        defer { controller.dismiss() }
+
+        #expect(controller.isVisible)
+        let panel = try #require(controller.panelForTesting)
+        #expect(!panel.hidesOnDeactivate)
+        #expect(panel.level == .floating)
+        #expect(panel.styleMask.contains(.nonactivatingPanel))
+        #expect(panel.collectionBehavior.contains(.canJoinAllSpaces))
+        #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+        #expect(panel.canBecomeKey)
+        #expect(panel.frame.width >= 520)
+        #expect(panel.frame.height >= 540)
+    }
+
     private func renderView<V: View>(_ view: V, appearance: NSAppearance.Name) throws -> NSImage {
         let hosting = NSHostingView(rootView: view)
         hosting.appearance = NSAppearance(named: appearance)

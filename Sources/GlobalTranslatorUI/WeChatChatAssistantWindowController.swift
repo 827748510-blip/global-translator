@@ -28,6 +28,9 @@ public final class NullWeChatChatPresenter: WeChatChatAssistantPresenting {
 final class WeChatChatAssistantPanel: NSPanel {
     var onPasteShortcut: (() -> Void)?
 
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if modifiers == .command,
@@ -45,51 +48,87 @@ final class WeChatChatAssistantPanel: NSPanel {
 
 @MainActor
 public final class WeChatChatAssistantWindowController: NSObject, WeChatChatAssistantPresenting, NSWindowDelegate {
+    private static let defaultSize = CGSize(width: 620, height: 740)
+    private static let minimumSize = NSSize(width: 520, height: 560)
+    private static let screenMargin: CGFloat = 24
+
     private var panel: WeChatChatAssistantPanel?
     private var hostingController: NSHostingController<WeChatChatAssistantView>?
+    private weak var currentViewModel: WeChatChatAssistantViewModel?
     public var onClose: (() -> Void)?
 
     public var isVisible: Bool {
         panel?.isVisible == true
     }
 
+    var panelForTesting: NSPanel? { panel }
+
     public override init() {
         super.init()
     }
 
+    public static func centeredFrame(size: CGSize, on visibleFrame: CGRect) -> CGRect {
+        let safeFrame = visibleFrame.insetBy(dx: screenMargin, dy: screenMargin)
+        let width = min(size.width, max(1, safeFrame.width))
+        let height = min(size.height, max(1, safeFrame.height))
+        let x = safeFrame.midX - width * 0.5
+        let y = safeFrame.midY - height * 0.5
+        return CGRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
+    }
+
     public func present(viewModel: WeChatChatAssistantViewModel) {
+        let activeScreen = Self.activeScreen()
+        let visibleFrame = activeScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
         if let existing = panel, let hosting = hostingController {
-            hosting.rootView = WeChatChatAssistantView(viewModel: viewModel)
+            if currentViewModel !== viewModel {
+                hosting.rootView = WeChatChatAssistantView(viewModel: viewModel)
+                currentViewModel = viewModel
+            }
             existing.onPasteShortcut = { [weak viewModel] in
                 viewModel?.pasteScreenshotsFromClipboard()
             }
-            NSApplication.shared.activate()
+            if !existing.isVisible {
+                let targetSize = CGSize(
+                    width: max(existing.minSize.width, existing.frame.width),
+                    height: max(existing.minSize.height, existing.frame.height)
+                )
+                existing.setFrame(Self.centeredFrame(size: targetSize, on: visibleFrame), display: true)
+            }
+            existing.orderFrontRegardless()
             existing.makeKeyAndOrderFront(nil)
             return
         }
 
-        let initialRect = NSRect(x: 0, y: 0, width: 620, height: 740)
+        let targetFrame = Self.centeredFrame(size: Self.defaultSize, on: visibleFrame)
         let newPanel = WeChatChatAssistantPanel(
-            contentRect: initialRect,
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            contentRect: targetFrame,
+            styleMask: [.titled, .closable, .resizable, .miniaturizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         newPanel.title = "微信聊天意图与回复助手"
         newPanel.isReleasedWhenClosed = false
-        newPanel.minSize = NSSize(width: 520, height: 560)
+        newPanel.hidesOnDeactivate = false
+        newPanel.isFloatingPanel = true
+        newPanel.becomesKeyOnlyIfNeeded = false
+        newPanel.level = .floating
+        newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        newPanel.minSize = Self.minimumSize
         newPanel.delegate = self
         newPanel.onPasteShortcut = { [weak viewModel] in
             viewModel?.pasteScreenshotsFromClipboard()
         }
 
         let hosting = NSHostingController(rootView: WeChatChatAssistantView(viewModel: viewModel))
+        hosting.sizingOptions = []
         newPanel.contentViewController = hosting
-        newPanel.center()
+        newPanel.setFrame(targetFrame, display: true)
 
         panel = newPanel
         hostingController = hosting
-        NSApplication.shared.activate()
+        currentViewModel = viewModel
+        newPanel.orderFrontRegardless()
         newPanel.makeKeyAndOrderFront(nil)
     }
 
@@ -99,5 +138,12 @@ public final class WeChatChatAssistantWindowController: NSObject, WeChatChatAssi
 
     public func windowWillClose(_ notification: Notification) {
         onClose?()
+    }
+
+    private static func activeScreen() -> NSScreen? {
+        let mouseLocation = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
     }
 }
