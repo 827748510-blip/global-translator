@@ -52,11 +52,15 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
     private static let voiceDurationRegex = try! NSRegularExpression(pattern: #"^(\d{1,3})\s*["”″'']$"#)
     private static let voiceBracketRegex = try! NSRegularExpression(pattern: #"\[语音\]|语音转文字失败|转文字失败"#)
     private static let atMentionRegex = try! NSRegularExpression(pattern: #"(?:^|\s)@[^\s@.，。,；;：:]{1,16}"#)
-    private static let corporateWatermarkRegex = try! NSRegularExpression(pattern: #"^[^\s@]{1,10}@[^\s@.]{2,16}(?:\s+\d{2,8})?$"#)
+    private static let corporateWatermarkRegex = try! NSRegularExpression(pattern: #"^([^\s@＠]{2,10})[@＠][^\s@＠.]{2,16}(?:\s*\d{2,8})?$"#)
     private static let digitsOnlyRegex = try! NSRegularExpression(pattern: #"^\d+$"#)
     private static let punctuationOnlyChars = CharacterSet.whitespacesAndNewlines
         .union(.punctuationCharacters)
         .union(.symbols)
+    private static let statusBarCarrierTokens: Set<String> = [
+        "5G", "4G", "3G", "LTE", "Wi-Fi", "WLAN",
+        "中国移动", "中国联通", "中国电信", "无服务", "飞行模式"
+    ]
     private static let groupTitleKeywords: [String] = [
         "小组", "讨论组", "项目组", "工作组", "研发组", "产品组", "运营组", "设计组", "专项组",
         "群聊", "项目群", "工作群", "交流群", "沟通群", "通知群", "同步群", "对接群",
@@ -154,6 +158,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         var reports: [ChatScreenshotExtractionReport] = []
         var detectedTitle: String?
         var isGroupByTitle = false
+        var watermarkSelfNameVotes: [String: Int] = [:]
         var failedIndices: [Int] = []
         var lowConfidenceIndices: [Int] = []
         var anyOCRException = false
@@ -184,6 +189,9 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             }
             if parsed.isGroupByTitle {
                 isGroupByTitle = true
+            }
+            for (name, count) in parsed.watermarkSelfNameVotes {
+                watermarkSelfNameVotes[name, default: 0] += count
             }
 
             if parsed.messages.isEmpty {
@@ -284,7 +292,18 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             ))
         }
 
-        let transcript = formatTranscript(messages: allMessages, chatTitle: detectedTitle)
+        let inferredSelfName = watermarkSelfNameVotes
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .first?
+            .key
+        let transcript = formatTranscript(
+            messages: allMessages,
+            chatTitle: detectedTitle,
+            inferredSelfName: inferredSelfName
+        )
         return ChatConversationContext(
             chatTitle: detectedTitle,
             conversationKind: conversationKind,
@@ -345,8 +364,9 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             // WeChat Light bubble (#95EC69) and Dark bubble (#2B9E5B / #3EB575).
             if g > r + 0.08 && g > b + 0.08 && g > 0.35 {
                 greenHits += 1
-            } else if b > r + 0.08 && b >= g - 0.02 && b > 0.45 {
-                // Enterprise WeChat / Lark / DingTalk light-blue self bubble.
+            } else if (b > r + 0.08 && b >= g - 0.02 && b > 0.45)
+                || (b > r + 0.10 && b > g + 0.05 && b > 0.30) {
+                // Enterprise WeChat / Lark / DingTalk light-blue and dark-mode navy-blue self bubbles.
                 blueHits += 1
             }
         }
@@ -434,6 +454,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
     private struct PageParseOutput {
         let chatTitle: String?
         let isGroupByTitle: Bool
+        let watermarkSelfNameVotes: [String: Int]
         let messages: [ChatMessageSegment]
         let averageConfidence: Float
         let lowConfidenceRatio: Float
@@ -468,11 +489,14 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             return PageParseOutput(
                 chatTitle: nil,
                 isGroupByTitle: false,
+                watermarkSelfNameVotes: [:],
                 messages: [],
                 averageConfidence: 0,
                 lowConfidenceRatio: 0
             )
         }
+
+        let watermarkSelfNameVotes = extractWatermarkSelfNameVotes(from: cleaned)
 
         // Separate top nav bar title, status bar chrome, bottom input chrome, and chat body.
         var navCandidates: [VisionTextObservation] = []
@@ -480,14 +504,25 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
 
         for obs in cleaned {
             let midY = obs.boundingBox.midY
+            let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if midY > 0.945 {
-                // Status bar (carrier, time, Wi-Fi, battery).
+                // Drop only genuine mobile status-bar chrome; preserve top messages in desktop crops.
+                if isStatusBarChrome(trimmed) {
+                    continue
+                }
+                bodyObservations.append(obs)
                 continue
             }
             if midY >= 0.875 && midY <= 0.945 {
-                if isUsefulTitleCandidate(obs) {
-                    navCandidates.append(obs)
+                if navNoiseTokens.contains(trimmed) {
+                    continue
                 }
+                let bubbleTone = page.bubbleToneSampler?(obs.boundingBox) ?? .unknown
+                if isUsefulTitleCandidate(obs) && !isSelfTone(bubbleTone) {
+                    navCandidates.append(obs)
+                    continue
+                }
+                bodyObservations.append(obs)
                 continue
             }
             if midY < 0.095 && isInputChrome(obs.text) {
@@ -693,6 +728,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         return PageParseOutput(
             chatTitle: navTitle,
             isGroupByTitle: isGroupTitle,
+            watermarkSelfNameVotes: watermarkSelfNameVotes,
             messages: messages,
             averageConfidence: averageConfidence,
             lowConfidenceRatio: lowRatio
@@ -892,7 +928,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
             if count >= 2 && text.count <= 24 && xSpread >= 0.12 && obs.confidence < 0.65 {
                 return false
             }
-            if count >= 3 && text.count <= 24 && obs.confidence < 0.40 {
+            if count >= 3 && text.count <= 24 && xSpread >= 0.08 && obs.confidence < 0.40 {
                 return false
             }
             return true
@@ -976,6 +1012,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         }
         let hasOpenParen = trimmed.contains("(") || trimmed.contains("（")
         let hasCloseParen = trimmed.contains(")") || trimmed.contains("）")
+            || trimmed.contains("]") || trimmed.contains("】")
         return hasOpenParen && hasCloseParen
     }
 
@@ -986,7 +1023,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
 
     private static func parseQuoteHeader(from text: String) -> (speaker: String, inlineBody: String)? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty, !isTimestampText(trimmed) else { return nil }
         // Split on the first top-level colon outside parentheses so times inside
         // WeCom nicknames like `刘利 (图图 (12.25/14:00-12.31/18:30 请假)):` stay intact.
         var depth = 0
@@ -1023,12 +1060,57 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         return (speaker: speaker, inlineBody: inlineBody)
     }
 
+    private static func isStatusBarChrome(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        if isTimestampText(trimmed) { return true }
+        if navNoiseTokens.contains(trimmed) { return true }
+        if matches(regex: digitsOnlyRegex, in: trimmed) { return true }
+        if trimmed.hasSuffix("%") { return true }
+        if statusBarCarrierTokens.contains(trimmed) { return true }
+        return trimmed.count <= 2
+    }
+
+    private static func extractWatermarkSelfNameVotes(
+        from observations: [VisionTextObservation]
+    ) -> [String: Int] {
+        var votes: [String: Int] = [:]
+        for obs in observations {
+            let text = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            guard let match = corporateWatermarkRegex.firstMatch(in: text, options: [], range: range),
+                  match.numberOfRanges >= 2,
+                  let nameRange = Range(match.range(at: 1), in: text) else {
+                continue
+            }
+            let name = String(text[nameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  !matches(regex: digitsOnlyRegex, in: name),
+                  !name.unicodeScalars.contains(where: { punctuationOnlyChars.contains($0) }) else {
+                continue
+            }
+            votes[name, default: 0] += 1
+        }
+        return votes
+    }
+
     private static func isUsefulTitleCandidate(_ obs: VisionTextObservation) -> Bool {
+        if let angle = obs.rotationDegrees, abs(angle) >= 5.5 { return false }
         let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, trimmed.count <= 32 else { return false }
+        guard trimmed.count >= 2, trimmed.count <= 22 else { return false }
+        if matches(regex: corporateWatermarkRegex, in: trimmed) { return false }
         if navNoiseTokens.contains(trimmed) { return false }
         if matches(regex: digitsOnlyRegex, in: trimmed) { return false }
         if isTimestampText(trimmed) { return false }
+        if trimmed.contains(where: { sentencePunctuationChars.contains($0) || $0 == ":" || $0 == "：" }) {
+            return false
+        }
+        let hasParen = trimmed.contains("(") || trimmed.contains("（")
+        if hasParen
+            && !matches(regex: groupTitleRegex, in: trimmed)
+            && !groupTitleKeywords.contains(where: { trimmed.contains($0) }) {
+            return false
+        }
         // Support both centered mobile titles and left-aligned desktop WeCom titles.
         return obs.boundingBox.midX >= 0.08 && obs.boundingBox.midX <= 0.85
     }
@@ -1204,7 +1286,8 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
 
     private static func formatTranscript(
         messages: [ChatMessageSegment],
-        chatTitle: String?
+        chatTitle: String?,
+        inferredSelfName: String? = nil
     ) -> String {
         var lines: [String] = []
         if let chatTitle, !chatTitle.isEmpty {
@@ -1228,19 +1311,59 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
                     body += " \(markerText)"
                 }
             }
+            if let selfName = inferredSelfName, !selfName.isEmpty {
+                body = annotateSelfMentions(in: body, selfName: selfName)
+            }
             if let quotedSpeaker = msg.quotedSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines),
                !quotedSpeaker.isEmpty {
+                let annotatedSpeaker: String
+                if let selfName = inferredSelfName,
+                   matchesSelfName(quotedSpeaker, selfName: selfName),
+                   !quotedSpeaker.contains("（我）") {
+                    annotatedSpeaker = "\(quotedSpeaker)（我）"
+                } else {
+                    annotatedSpeaker = quotedSpeaker
+                }
                 let quoteBody = msg.quotedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !quoteBody.isEmpty {
-                    lines.append("\(msg.role.displayLabel) [引用 \(quotedSpeaker)：「\(quoteBody)」]：\(body)")
+                    lines.append("\(msg.role.displayLabel) [引用 \(annotatedSpeaker)：「\(quoteBody)」]：\(body)")
                 } else {
-                    lines.append("\(msg.role.displayLabel) [引用 \(quotedSpeaker)]：\(body)")
+                    lines.append("\(msg.role.displayLabel) [引用 \(annotatedSpeaker)]：\(body)")
                 }
             } else {
                 lines.append("\(msg.role.displayLabel)：\(body)")
             }
         }
         return lines.joined(separator: "\n")
+    }
+
+    private static func matchesSelfName(_ candidate: String, selfName: String) -> Bool {
+        guard !selfName.isEmpty else { return false }
+        if candidate == selfName { return true }
+        guard candidate.hasPrefix(selfName) else { return false }
+        let nextIndex = candidate.index(candidate.startIndex, offsetBy: selfName.count)
+        guard nextIndex < candidate.endIndex else { return true }
+        let next = candidate[nextIndex]
+        return next.isWhitespace || next == "(" || next == "（"
+    }
+
+    private static func annotateSelfMentions(in body: String, selfName: String) -> String {
+        guard !selfName.isEmpty else { return body }
+        var output = body
+        for prefix in ["@", "＠"] {
+            let needle = "\(prefix)\(selfName)"
+            var searchStart = output.startIndex
+            while let range = output.range(of: needle, range: searchStart..<output.endIndex) {
+                let rest = output[range.upperBound...]
+                if rest.hasPrefix("（我）") || rest.hasPrefix("(我)") {
+                    searchStart = range.upperBound
+                    continue
+                }
+                output.insert(contentsOf: "（我）", at: range.upperBound)
+                searchStart = output.index(range.upperBound, offsetBy: 3)
+            }
+        }
+        return output
     }
 
     private static func joinInlineText(_ lhs: String, _ rhs: String) -> String {

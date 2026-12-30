@@ -277,6 +277,7 @@ struct WeChatScreenshotContextExtractorTests {
         #expect(context.conversationKind == .group)
         #expect(!context.formattedTranscript.contains("亚声威格"))
         #expect(!context.formattedTranscript.contains("7623"))
+        #expect(!context.formattedTranscript.contains("邱显滋"))
         #expect(context.screenshotReports.first?.status == .good)
         #expect(!context.notices.contains { $0.kind == .lowOCRQuality })
         #expect(context.messages.count == 4)
@@ -318,6 +319,81 @@ struct WeChatScreenshotContextExtractorTests {
         )
         let leadInContext = try WeChatScreenshotContextExtractor.buildContext(from: [leadInPage])
         #expect(leadInContext.messages.allSatisfy { $0.quotedSpeaker == nil })
+    }
+
+    @Test
+    func detectsDarkModeNavyBlueSelfBubbleAndKeepsDarkGreyNeutral() throws {
+        let navy = try #require(makeSolidColorImage(width: 200, height: 100, r: 0.024, g: 0.257, b: 0.429))
+        #expect(WeChatScreenshotContextExtractor.sampleBubbleTone(
+            in: navy,
+            normalizedBox: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)
+        ) == .blueMe)
+
+        let darkGrey = try #require(makeSolidColorImage(width: 200, height: 100, r: 0.18, g: 0.18, b: 0.18))
+        #expect(WeChatScreenshotContextExtractor.sampleBubbleTone(
+            in: darkGrey,
+            normalizedBox: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)
+        ) == .neutral)
+    }
+
+    @Test
+    func annotatesSelfQuoteAndMentionsFromMajorityWatermarkAndPreservesTopCropAndDarkNicknames() throws {
+        let page = WeChatOCRPageInput(
+            screenshotIndex: 1,
+            imageSize: CGSize(width: 1_160, height: 794),
+            observations: [
+                obs("刘利（图图（12.25/14:00-12.31/18:30请假））", x: 0.053, y: 0.940, w: 0.262, h: 0.023, confidence: 0.50),
+                obs("我给她们规定的9:35全部上线 下午14:3分全部上线", x: 0.064, y: 0.892, w: 0.353, h: 0.028, confidence: 0.50),
+                obs("邱品滋＠亚声威格7623", x: 0.478, y: 0.852, w: 0.158, h: 0.085, confidence: 0.30, rotationDegrees: 18.0),
+                obs("14:03分，还是14:30分", x: 0.767, y: 0.804, w: 0.164, h: 0.030, confidence: 0.50),
+                obs("刘利（图图（12.25/14:00-12.31/18:30请假））", x: 0.053, y: 0.741, w: 0.262, h: 0.023, confidence: 0.50),
+                obs("14:03", x: 0.064, y: 0.695, w: 0.043, h: 0.020, confidence: 0.50),
+                obs("黄康（康康（高新写字楼二楼））", x: 0.053, y: 0.625, w: 0.181, h: 0.023, confidence: 0.30),
+                obs("邱显滋：", x: 0.077, y: 0.574, w: 0.052, h: 0.026, confidence: 0.30),
+                obs("这种状态还得让她们自己去改，系统改了", x: 0.077, y: 0.535, w: 0.280, h: 0.025, confidence: 0.50),
+                obs("直接默认好一些，然后接单后 摄影会去催，他们没拉完可以先暂停", x: 0.064, y: 0.485, w: 0.440, h: 0.028, confidence: 0.50),
+                obs("黄康（康康（高新写字楼二楼）】", x: 0.053, y: 0.416, w: 0.181, h: 0.025, confidence: 0.30),
+                obs("省的你系统反复提醒不看", x: 0.064, y: 0.365, w: 0.200, h: 0.028, confidence: 0.50),
+                obs("邱显滋＠亚声威格7623", x: 0.781, y: 0.440, w: 0.158, h: 0.089, confidence: 0.30, rotationDegrees: 18.0),
+                obs("邱显滋＠亚声威格7623", x: 0.358, y: 0.275, w: 0.157, h: 0.087, confidence: 0.30, rotationDegrees: 18.0),
+                obs("矛盾转移是吧", x: 0.817, y: 0.282, w: 0.114, h: 0.030, confidence: 0.50),
+                obs("12:22", x: 0.479, y: 0.214, w: 0.041, h: 0.025, confidence: 1.00),
+                obs("邱显滋＠亚声威格7623", x: 0.599, y: 0.192, w: 0.160, h: 0.092, confidence: 0.30, rotationDegrees: 18.0),
+                obs("黄康（康康（高新写字楼二楼））", x: 0.053, y: 0.162, w: 0.181, h: 0.023, confidence: 0.30),
+                obs("这有啥矛盾 本来就给足了时间 你说的这种情况是15分钟没拉完", x: 0.066, y: 0.113, w: 0.441, h: 0.028, confidence: 0.50),
+                obs("邱品滋＠亚声威格7623", x: 0.841, y: 0.111, w: 0.157, h: 0.086, confidence: 0.30, rotationDegrees: 18.0)
+            ],
+            bubbleToneSampler: { box in
+                box.minX >= 0.70 ? .blueMe : .neutral
+            }
+        )
+
+        let context = try WeChatScreenshotContextExtractor.buildContext(from: [page])
+        #expect(context.chatTitle == nil)
+        #expect(context.conversationKind == .group)
+        #expect(!context.formattedTranscript.contains("亚声威格"))
+        #expect(!context.formattedTranscript.contains("7623"))
+        #expect(!context.formattedTranscript.contains("邱品滋"))
+        #expect(context.formattedTranscript.contains("我给她们规定的9:35全部上线"))
+        #expect(context.formattedTranscript.contains("我：14:03分，还是14:30分"))
+        #expect(context.formattedTranscript.contains("[引用 邱显滋（我）：「这种状态还得让她们自己去改，系统改了」]"))
+        #expect(context.formattedTranscript.contains("黄康（康康（高新写字楼二楼）】"))
+        #expect(context.formattedTranscript.contains("我：矛盾转移是吧"))
+        #expect(context.messages.last?.role == .groupMember(name: "黄康（康康（高新写字楼二楼））"))
+
+        // Verify @mention self-annotation when watermark matches the mentioned name.
+        let mentionPage = WeChatOCRPageInput(
+            screenshotIndex: 1,
+            imageSize: CGSize(width: 900, height: 1_200),
+            observations: [
+                obs("邱显滋@亚声威格 7623", x: 0.32, y: 0.68, w: 0.25, h: 0.03, confidence: 0.35, rotationDegrees: 18.0),
+                obs("黄康", x: 0.10, y: 0.60, w: 0.10, h: 0.022, confidence: 0.50),
+                obs("@邱显滋 麻烦看一下这个问题", x: 0.10, y: 0.54, w: 0.40, h: 0.032, confidence: 0.50)
+            ]
+        )
+        let mentionContext = try WeChatScreenshotContextExtractor.buildContext(from: [mentionPage])
+        #expect(mentionContext.formattedTranscript.contains("@邱显滋（我）"))
+        #expect(!mentionContext.formattedTranscript.contains("亚声威格"))
     }
 
     @Test

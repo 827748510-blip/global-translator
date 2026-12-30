@@ -64,6 +64,9 @@ struct WeChatChatAnalysisTests {
         #expect(system.contains("replySuggestions"))
         #expect(system.contains("addressedStatus"))
         #expect(system.contains("likelyToOthers"))
+        #expect(system.contains("likelyToUser"))
+        #expect(system.contains("（我）"))
+        #expect(system.contains("旁观插话"))
 
         let notices = [
             ChatQualityNotice(kind: .groupChatDetected, severity: .info, message: WeChatChatAnalysisSupport.groupChatDetectedNoticeCopy)
