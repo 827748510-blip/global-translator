@@ -322,6 +322,7 @@ public struct WeChatChatAssistantView: View {
                         )
                         .accessibilityLabel("提取的聊天文字")
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 6)
             } label: {
                 Text(viewModel.hasManualTranscriptEdit ? "查看或校对提取的聊天记录（已手动修改）" : "查看或校对提取的聊天记录")
@@ -611,12 +612,16 @@ public struct WeChatChatAssistantView: View {
         let totalDetails = result.keySignals.count + result.uncertainties.count
         return GTSettingsCard {
             HStack(alignment: .center, spacing: GTSpacing.xSmall) {
-                Text("对方可能在想什么")
+                Text(result.addressedStatus == .likelyToOthers ? "对话意图解读" : "对方可能在想什么")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(GTColor.primaryText)
                 Spacer(minLength: GTSpacing.xSmall)
                 badge(text: result.conversationKind.displayTitle, tinted: false)
                 badge(text: "确定性：\(result.confidence.displayTitle)", tinted: result.confidence == .low)
+            }
+
+            if result.conversationKind == .group || result.addressedStatus != .likelyToUser {
+                addresseeCalloutBanner(result)
             }
 
             Text(result.intentSummary)
@@ -662,6 +667,7 @@ public struct WeChatChatAssistantView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
                         if !result.uncertainties.isEmpty {
@@ -678,26 +684,94 @@ public struct WeChatChatAssistantView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 2)
                     .padding(.top, 8)
                 } label: {
                     Text("查看判断依据与注意点（共 \(totalDetails) 条）")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(GTColor.secondaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
+    private func addresseeCalloutBanner(_ result: ChatIntentAnalysisResult) -> some View {
+        let shape = RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
+        let isWarm: Bool
+        let iconName: String
+        let title: String
+        let fallbackBody: String
+        switch result.addressedStatus {
+        case .likelyToOthers:
+            isWarm = true
+            iconName = "exclamationmark.bubble.fill"
+            title = "可能不是在对你说"
+            fallbackBody = "截图中更像是群内其他成员之间的交流，通常无需主动插话。"
+        case .uncertain:
+            isWarm = true
+            iconName = "questionmark.bubble.fill"
+            title = "暂不确定是否在对你说"
+            fallbackBody = "缺少 @ 提及或你的发言记录，建议先结合群聊上下文确认。"
+        case .groupBroadcast:
+            isWarm = false
+            iconName = "megaphone"
+            title = "群内面向大家发言"
+            fallbackBody = "对方更像是在群里同步信息或征询大家意见。"
+        case .likelyToUser:
+            isWarm = false
+            iconName = "checkmark.bubble"
+            title = "大概率在对你说"
+            fallbackBody = "结合上下文或点名信息，这条消息大概率是在找你沟通。"
+        }
+        let trimmedReason = result.addressedExplanation?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bodyText = (trimmedReason?.isEmpty == false) ? trimmedReason! : fallbackBody
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: iconName)
+                .font(.system(size: 14))
+                .foregroundStyle(isWarm ? GTColor.starAccent : GTColor.accent)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(isWarm ? GTColor.starAccent : GTColor.primaryText)
+                Text(bodyText)
+                    .font(.system(size: 13))
+                    .lineSpacing(3)
+                    .foregroundStyle(GTColor.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isWarm ? GTColor.starBannerFill : GTColor.fieldFill)
+        .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(
+                isWarm ? GTColor.starBannerBorder : GTColor.hairline,
+                lineWidth: GTControlMetrics.fieldStrokeWidth
+            )
+        )
+    }
+
     private func replySuggestionsCard(_ result: ChatIntentAnalysisResult) -> some View {
-        GTSettingsCard {
+        let isLikelyToOthers = result.addressedStatus == .likelyToOthers
+        return GTSettingsCard {
             HStack(alignment: .center) {
-                Text("可直接发送的回复")
+                Text(isLikelyToOthers ? "如想参与，可参考以下回复" : "可直接发送的回复")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(GTColor.primaryText)
                 Spacer()
-                Text("点击右侧按钮即可复制")
+                Text(isLikelyToOthers ? "大概率无需回复；若想参与可复制" : "点击右侧按钮即可复制")
                     .font(.system(size: 12))
                     .foregroundStyle(GTColor.secondaryText)
             }

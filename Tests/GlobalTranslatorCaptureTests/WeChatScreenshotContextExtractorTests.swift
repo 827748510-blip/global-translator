@@ -252,6 +252,75 @@ struct WeChatScreenshotContextExtractorTests {
     }
 
     @Test
+    func parsesDarkModeWeComGroupQuoteReplyAtHalfConfidenceWithoutWatermarkOrFalseLowOCR() throws {
+        let page = WeChatOCRPageInput(
+            screenshotIndex: 1,
+            imageSize: CGSize(width: 1_200, height: 1_600),
+            observations: [
+                obs("道具商城搭建小组", x: 0.03, y: 0.91, w: 0.28, h: 0.03, confidence: 0.50),
+                obs("黄康 (康康 (高新写字楼 二楼))", x: 0.08, y: 0.78, w: 0.34, h: 0.024, confidence: 0.50),
+                obs("也是个工作狂", x: 0.08, y: 0.73, w: 0.22, h: 0.030, confidence: 0.50),
+                obs("黄康 (康康 (高新写字楼 二楼))", x: 0.08, y: 0.65, w: 0.34, h: 0.024, confidence: 0.50),
+                obs("哈哈哈", x: 0.08, y: 0.60, w: 0.12, h: 0.030, confidence: 0.50),
+                obs("刘利 (图图 (12.25/14:00-12.31/18:30 请假))", x: 0.08, y: 0.52, w: 0.48, h: 0.024, confidence: 0.50),
+                obs("我这一天和婷婷交流了好多...", x: 0.08, y: 0.47, w: 0.42, h: 0.030, confidence: 0.50),
+                obs("黄康 (康康 (高新写字楼 二楼))", x: 0.08, y: 0.37, w: 0.34, h: 0.024, confidence: 0.50),
+                obs("刘利 (图图 (12.25/14:00-12.31/18:30 请假)):", x: 0.11, y: 0.325, w: 0.49, h: 0.024, confidence: 0.50),
+                obs("我这一天和婷婷交流了好多...", x: 0.11, y: 0.285, w: 0.40, h: 0.026, confidence: 0.50),
+                obs("可以考虑，等你回来再商量，好好放松一下先", x: 0.08, y: 0.225, w: 0.58, h: 0.032, confidence: 0.50),
+                obs("邱显滋@亚声威格 7623", x: 0.38, y: 0.55, w: 0.30, h: 0.028, confidence: 0.35, rotationDegrees: 18.0)
+            ]
+        )
+
+        let context = try WeChatScreenshotContextExtractor.buildContext(from: [page])
+        #expect(context.chatTitle == "道具商城搭建小组")
+        #expect(context.conversationKind == .group)
+        #expect(!context.formattedTranscript.contains("亚声威格"))
+        #expect(!context.formattedTranscript.contains("7623"))
+        #expect(context.screenshotReports.first?.status == .good)
+        #expect(!context.notices.contains { $0.kind == .lowOCRQuality })
+        #expect(context.messages.count == 4)
+
+        let last = try #require(context.messages.last)
+        #expect(last.role == .groupMember(name: "黄康 (康康 (高新写字楼 二楼))"))
+        #expect(last.quotedSpeaker == "刘利 (图图 (12.25/14:00-12.31/18:30 请假))")
+        #expect(last.quotedText == "我这一天和婷婷交流了好多...")
+        #expect(last.text == "可以考虑，等你回来再商量，好好放松一下先")
+        #expect(context.formattedTranscript.contains("[引用 刘利"))
+    }
+
+    @Test
+    func parsesTightCroppedGroupQuoteWithoutTitleBarAndIgnoresLeadInColon() throws {
+        let tightCrop = WeChatOCRPageInput(
+            screenshotIndex: 1,
+            imageSize: CGSize(width: 720, height: 420),
+            observations: [
+                obs("黄康 (康康 (高新写字楼 二楼))", x: 0.05, y: 0.72, w: 0.72, h: 0.055, confidence: 0.50),
+                obs("刘利 (图图 (12.25/14:00-12.31/18:30 请假)):", x: 0.08, y: 0.62, w: 0.74, h: 0.055, confidence: 0.50),
+                obs("我这一天和婷婷交流了好多...", x: 0.08, y: 0.52, w: 0.68, h: 0.058, confidence: 0.50),
+                obs("可以考虑，等你回来再商量", x: 0.05, y: 0.36, w: 0.70, h: 0.072, confidence: 0.50)
+            ]
+        )
+        let context = try WeChatScreenshotContextExtractor.buildContext(from: [tightCrop])
+        #expect(context.conversationKind == .group)
+        #expect(context.messages.count == 1)
+        #expect(context.messages[0].role == .groupMember(name: "黄康 (康康 (高新写字楼 二楼))"))
+        #expect(context.messages[0].quotedSpeaker == "刘利 (图图 (12.25/14:00-12.31/18:30 请假))")
+
+        let leadInPage = WeChatOCRPageInput(
+            screenshotIndex: 1,
+            imageSize: CGSize(width: 900, height: 1_200),
+            observations: [
+                obs("方案如下：", x: 0.12, y: 0.72, w: 0.24, h: 0.035),
+                obs("先完成第一版测试", x: 0.12, y: 0.65, w: 0.38, h: 0.035),
+                obs("下周一同步结论", x: 0.12, y: 0.58, w: 0.36, h: 0.035)
+            ]
+        )
+        let leadInContext = try WeChatScreenshotContextExtractor.buildContext(from: [leadInPage])
+        #expect(leadInContext.messages.allSatisfy { $0.quotedSpeaker == nil })
+    }
+
+    @Test
     func throwsWhenAllScreenshotsFailOrHaveNoText() async {
         let failingExtractor = WeChatScreenshotContextExtractor(recognizer: ThrowingOCRRecognizer())
         guard let image = makeSolidColorImage(width: 240, height: 480, r: 1, g: 1, b: 1) else {

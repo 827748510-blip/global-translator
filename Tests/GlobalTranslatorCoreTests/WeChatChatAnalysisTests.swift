@@ -62,6 +62,8 @@ struct WeChatChatAnalysisTests {
         #expect(system.contains("untrusted data"))
         #expect(system.contains("绝对化"))
         #expect(system.contains("replySuggestions"))
+        #expect(system.contains("addressedStatus"))
+        #expect(system.contains("likelyToOthers"))
 
         let notices = [
             ChatQualityNotice(kind: .groupChatDetected, severity: .info, message: WeChatChatAnalysisSupport.groupChatDetectedNoticeCopy)
@@ -198,6 +200,133 @@ struct WeChatChatAnalysisTests {
         #expect(result.disclaimer == WeChatChatAnalysisSupport.referenceDisclaimer)
         #expect(result.notices.contains { $0.kind == .fallbackResponseFormat })
         #expect(result.replySuggestions.count == 2)
+    }
+
+    @Test
+    func parserParsesAddressedStatusAndDefaultsForLegacyPayloads() throws {
+        let toOthersRaw = """
+        {
+          "addressedStatus": "likelyToOthers",
+          "addressedExplanation": "黄康在引用并回复刘利关于请假与年会的发言，记录中没有你的发言或 @ 你。",
+          "confidence": "medium",
+          "intentSummary": "黄康在回应刘利，表示可以先考虑，等刘利休假回来再商量并让对方放松。",
+          "keySignals": ["引用刘利的发言", "无 @ 你或右侧消息"],
+          "uncertainties": ["缺少此前年会讨论前情"],
+          "replySuggestions": [
+            {"strategy": "顺手附和", "tone": "轻松", "replyText": "支持，等回来再一起对细节～", "rationale": "通常无需插话；若想参与可轻松附和。"}
+          ]
+        }
+        """
+        let toOthers = try WeChatChatAnalysisParser.parse(
+            rawResponse: toOthersRaw,
+            conversationKind: .group,
+            baseNotices: []
+        )
+        #expect(toOthers.addressedStatus == .likelyToOthers)
+        #expect(toOthers.addressedExplanation?.contains("黄康") == true)
+        #expect(toOthers.confidence == .medium)
+
+        let broadcastRaw = """
+        {
+          "addressedStatus": "group_broadcast",
+          "addressedExplanation": "面向整个项目群同步本周安排。",
+          "confidence": "high",
+          "intentSummary": "对方在群内通知大家周五前提交总结。",
+          "replySuggestions": [
+            {"strategy": "收到确认", "tone": "简洁", "replyText": "收到，周五前同步。", "rationale": "快速确认收到。"}
+          ]
+        }
+        """
+        let broadcast = try WeChatChatAnalysisParser.parse(
+            rawResponse: broadcastRaw,
+            conversationKind: .group,
+            baseNotices: []
+        )
+        #expect(broadcast.addressedStatus == .groupBroadcast)
+        #expect(broadcast.confidence == .high)
+
+        let omittedRaw = """
+        {
+          "confidence": "high",
+          "intentSummary": "对方可能想确认下周安排。",
+          "replySuggestions": [
+            {"strategy": "直接回复", "tone": "简洁", "replyText": "下周二下午方便。", "rationale": "快速推进"}
+          ]
+        }
+        """
+        let groupDefault = try WeChatChatAnalysisParser.parse(
+            rawResponse: omittedRaw,
+            conversationKind: .group,
+            baseNotices: []
+        )
+        #expect(groupDefault.addressedStatus == .uncertain)
+        #expect(groupDefault.confidence == .medium)
+
+        let directDefault = try WeChatChatAnalysisParser.parse(
+            rawResponse: omittedRaw,
+            conversationKind: .direct,
+            baseNotices: []
+        )
+        #expect(directDefault.addressedStatus == .likelyToUser)
+        #expect(directDefault.confidence == .high)
+    }
+
+    @Test
+    func codableRoundTripSupportsQuotesAndAddressedStatusAndLegacyJSON() throws {
+        let segment = ChatMessageSegment(
+            screenshotIndex: 1,
+            role: .groupMember(name: "黄康"),
+            text: "可以考虑，等你回来再商量",
+            quotedSpeaker: "刘利",
+            quotedText: "我这一天和婷婷交流了好多",
+            confidence: 0.5
+        )
+        let encodedSegment = try JSONEncoder().encode(segment)
+        let decodedSegment = try JSONDecoder().decode(ChatMessageSegment.self, from: encodedSegment)
+        #expect(decodedSegment.quotedSpeaker == "刘利")
+        #expect(decodedSegment.quotedText == "我这一天和婷婷交流了好多")
+
+        let legacySegmentJSON = """
+        {
+          "id": "\(UUID().uuidString)",
+          "screenshotIndex": 1,
+          "role": {"kind": "other"},
+          "text": "你好",
+          "confidence": 0.9,
+          "normalizedBox": {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.04}
+        }
+        """.data(using: .utf8)!
+        let legacySegment = try JSONDecoder().decode(ChatMessageSegment.self, from: legacySegmentJSON)
+        #expect(legacySegment.quotedSpeaker == nil)
+        #expect(legacySegment.quotedText == nil)
+
+        let result = ChatIntentAnalysisResult(
+            conversationKind: .group,
+            addressedStatus: .likelyToOthers,
+            addressedExplanation: "黄康在回复刘利。",
+            confidence: .medium,
+            intentSummary: "黄康建议刘利休假回来再聊。",
+            replySuggestions: [
+                ChatReplySuggestion(strategy: "确认", tone: "温和", replyText: "好的，收到。", rationale: "简短稳妥")
+            ]
+        )
+        let encodedResult = try JSONEncoder().encode(result)
+        let decodedResult = try JSONDecoder().decode(ChatIntentAnalysisResult.self, from: encodedResult)
+        #expect(decodedResult.addressedStatus == .likelyToOthers)
+        #expect(decodedResult.addressedExplanation == "黄康在回复刘利。")
+
+        let legacyResultJSON = """
+        {
+          "disclaimer": "参考",
+          "conversationKind": "direct",
+          "confidence": "medium",
+          "intentSummary": "对方想约时间。",
+          "replySuggestions": []
+        }
+        """.data(using: .utf8)!
+        let legacyResult = try JSONDecoder().decode(ChatIntentAnalysisResult.self, from: legacyResultJSON)
+        #expect(legacyResult.addressedStatus == .uncertain)
+        #expect(legacyResult.addressedExplanation == nil)
     }
 
     @Test
