@@ -88,6 +88,8 @@ public final class WeChatChatAssistantViewModel {
         }
     }
     public var isTranscriptExpanded: Bool = false
+    public var isControlsExpanded: Bool = true
+    public var isDetailsExpanded: Bool = false
     public var userNote: String = ""
     public var redactSensitiveInfo: Bool = true
     public var backendKind: BackendKind = .deepSeekCloud
@@ -177,6 +179,8 @@ public final class WeChatChatAssistantViewModel {
         isApplyingExtractedTranscript = false
         hasManualTranscriptEdit = false
         isOCRDirty = false
+        isControlsExpanded = true
+        isDetailsExpanded = false
     }
 
     public func chooseScreenshotFiles() {
@@ -206,6 +210,8 @@ public final class WeChatChatAssistantViewModel {
     public func clearAll() {
         copyFeedbackTask?.cancel()
         copiedSuggestionID = nil
+        isControlsExpanded = true
+        isDetailsExpanded = false
         actions?.clearAll()
     }
 

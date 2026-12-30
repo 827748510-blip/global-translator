@@ -16,46 +16,131 @@ public struct WeChatChatAssistantView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: GTSpacing.small) {
-            headerSection
+            headerBar
 
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: GTSpacing.small) {
-                    screenshotsCard
-                    optionsAndContextCard
+                VStack(alignment: .leading, spacing: 14) {
+                    if showsExpandedControls {
+                        controlsPanel
+                    } else {
+                        collapsedControlsBar
+                    }
+
                     resultsSection
                 }
-                .padding(.bottom, GTSpacing.small)
+                .padding(.bottom, GTSpacing.medium)
             }
             .scrollIndicators(.automatic)
         }
-        .padding(GTSpacing.medium)
-        .frame(minWidth: 520, minHeight: 540)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(minWidth: 560, minHeight: 580)
         .background(GTColor.panelBackground)
         .foregroundStyle(GTColor.primaryText)
+        .overlay(dropBorderOverlay)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
+        .onChange(of: viewModel.phase) { _, newPhase in
+            switch newPhase {
+            case .completed:
+                if reduceMotion {
+                    viewModel.isControlsExpanded = false
+                    viewModel.isDetailsExpanded = false
+                } else {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        viewModel.isControlsExpanded = false
+                        viewModel.isDetailsExpanded = false
+                    }
+                }
+            case .failed, .idle:
+                viewModel.isControlsExpanded = true
+            case .extractingOCR, .analyzing:
+                break
+            }
+        }
     }
 
-    // MARK: - Header & Privacy
+    private var showsExpandedControls: Bool {
+        switch viewModel.phase {
+        case .idle, .failed:
+            return true
+        case .extractingOCR, .analyzing, .completed:
+            return viewModel.isControlsExpanded
+        }
+    }
 
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: GTSpacing.xxSmall) {
+    private var dropBorderOverlay: some View {
+        RoundedRectangle(cornerRadius: GTRadius.card, style: .continuous)
+            .strokeBorder(
+                isDropTargeted ? GTColor.accent : Color.clear,
+                style: StrokeStyle(lineWidth: 2, dash: [7, 5])
+            )
+            .padding(6)
+            .allowsHitTesting(false)
+    }
+
+    // MARK: - Compact Single-Row Header Bar
+
+    private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: GTSpacing.xSmall) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("微信聊天意图与回复助手")
-                        .font(GTType.stateLine)
-                    Text(viewModel.privacyBoundaryDescription)
-                        .font(GTType.caption)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("微信意图理解与回复")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(GTColor.primaryText)
+                    Text(statusSubtitle)
+                        .font(.system(size: 12))
                         .foregroundStyle(GTColor.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(1)
                 }
+
                 Spacer(minLength: GTSpacing.xSmall)
+
+                Menu {
+                    Button("选择本地截图…") {
+                        viewModel.chooseScreenshotFiles()
+                    }
+                    Button("粘贴剪贴板图片") {
+                        viewModel.pasteScreenshotsFromClipboard()
+                    }
+                    Button("框选屏幕区域") {
+                        viewModel.captureScreenRegionForChat()
+                    }
+                } label: {
+                    Label("加截图", systemImage: "plus")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(GTColor.primaryText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(minHeight: 30)
+                        .background(GTColor.fieldFill)
+                        .clipShape(RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
+                                .strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
+                        )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(!viewModel.canAddMoreScreenshots || viewModel.isBusy)
+                .accessibilityLabel("添加微信聊天截图")
+
+                if showsRerunInHeader {
+                    Button("重新分析") {
+                        viewModel.triggerAnalyze()
+                    }
+                    .buttonStyle(GTSecondaryPillButtonStyle())
+                    .disabled(!viewModel.canAnalyze)
+                    .accessibilityLabel("重新分析当前截图")
+                }
+
                 if !viewModel.screenshots.isEmpty || !viewModel.editableTranscript.isEmpty || viewModel.phase != .idle {
                     Button("清空") {
                         viewModel.clearAll()
                     }
-                    .buttonStyle(GTSecondaryPillButtonStyle(compact: true))
+                    .buttonStyle(GTSecondaryPillButtonStyle())
                     .disabled(viewModel.isBusy)
                     .accessibilityLabel("清空当前截图与分析结果")
                 }
@@ -63,7 +148,7 @@ public struct WeChatChatAssistantView: View {
 
             if let feedback = viewModel.transientFeedback, !feedback.isEmpty {
                 Text(feedback)
-                    .font(GTType.caption)
+                    .font(.system(size: 13))
                     .foregroundStyle(GTColor.accent)
                     .accessibilityLabel("操作提示")
                     .accessibilityValue(feedback)
@@ -71,18 +156,97 @@ public struct WeChatChatAssistantView: View {
         }
     }
 
-    // MARK: - Screenshots Card
+    private var statusSubtitle: String {
+        let countText = viewModel.screenshots.isEmpty
+            ? "未添加截图"
+            : "\(viewModel.screenshots.count) 张截图"
+        let backendText = viewModel.backendKind == .local ? "全程本机处理" : "原图仅本机识别"
+        let privacyText = viewModel.redactSensitiveInfo ? "自动脱敏已开" : "未开启脱敏"
+        return "\(countText) · \(backendText) · \(privacyText)"
+    }
 
-    private var screenshotsCard: some View {
-        GTSettingsCard {
-            HStack(alignment: .center, spacing: GTSpacing.xSmall) {
-                Text("1. 添加微信聊天截图（\(viewModel.screenshots.count)/\(WeChatChatAnalysisSupport.maxScreenshots)）")
-                    .font(GTType.cardTitle)
-                    .foregroundStyle(GTColor.secondaryText)
+    private var showsRerunInHeader: Bool {
+        if case .completed = viewModel.phase {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Collapsed Controls Toggle Bar
+
+    private var collapsedControlsBar: some View {
+        Button {
+            if reduceMotion {
+                viewModel.isControlsExpanded.toggle()
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    viewModel.isControlsExpanded.toggle()
+                }
+            }
+        } label: {
+            HStack(spacing: GTSpacing.xSmall) {
+                Image(systemName: "photo.stack")
+                    .font(.system(size: 13))
+                    .foregroundStyle(GTColor.accent)
+                    .accessibilityHidden(true)
+                Text("管理截图（\(viewModel.screenshots.count) 张）· 补充背景 · 校对提取文字")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(GTColor.primaryText)
                 Spacer(minLength: GTSpacing.xSmall)
-                Text("按从早到晚排序")
-                    .font(GTType.caption)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(GTColor.secondaryText)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(reduceTransparency ? GTColor.sectionFill : GTColor.cardSurface)
+            .clipShape(RoundedRectangle(cornerRadius: GTRadius.card, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: GTRadius.card, style: .continuous)
+                    .strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("展开截图管理与文字校对面板")
+    }
+
+    // MARK: - Expanded Controls Panel
+
+    private var controlsPanel: some View {
+        @Bindable var bindable = viewModel
+        return GTSettingsCard {
+            HStack(alignment: .center, spacing: GTSpacing.xSmall) {
+                Text("截图与上下文（\(viewModel.screenshots.count)/\(WeChatChatAnalysisSupport.maxScreenshots)）")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(GTColor.primaryText)
+                Spacer(minLength: GTSpacing.xSmall)
+                if case .completed = viewModel.phase {
+                    Button {
+                        if reduceMotion {
+                            viewModel.isControlsExpanded = false
+                        } else {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                viewModel.isControlsExpanded = false
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("收起")
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(GTColor.secondaryText)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("按从早到晚排序")
+                        .font(.system(size: 12))
+                        .foregroundStyle(GTColor.secondaryText)
+                }
             }
 
             HStack(spacing: GTSpacing.xSmall) {
@@ -91,21 +255,18 @@ public struct WeChatChatAssistantView: View {
                 }
                 .buttonStyle(GTSecondaryPillButtonStyle())
                 .disabled(!viewModel.canAddMoreScreenshots || viewModel.isBusy)
-                .accessibilityHint("从本地文件夹选择一张或多张微信聊天截图")
 
                 Button("粘贴剪贴板") {
                     viewModel.pasteScreenshotsFromClipboard()
                 }
                 .buttonStyle(GTSecondaryPillButtonStyle())
                 .disabled(!viewModel.canAddMoreScreenshots || viewModel.isBusy)
-                .accessibilityHint("粘贴剪贴板中的图片，也可直接按 Command+V")
 
                 Button("框选截屏") {
                     viewModel.captureScreenRegionForChat()
                 }
                 .buttonStyle(GTSecondaryPillButtonStyle())
                 .disabled(!viewModel.canAddMoreScreenshots || viewModel.isBusy)
-                .accessibilityHint("框选屏幕上的微信聊天窗口并加入分析列表")
 
                 Spacer(minLength: 0)
             }
@@ -122,30 +283,88 @@ public struct WeChatChatAssistantView: View {
                     .padding(.vertical, 2)
                 }
                 .scrollIndicators(.automatic)
-                .overlay(
-                    RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-                        .strokeBorder(
-                            isDropTargeted ? GTColor.accent : Color.clear,
-                            style: StrokeStyle(lineWidth: 2, dash: [5, 4])
-                        )
-                )
             }
+
+            Divider()
+
+            Toggle(isOn: $bindable.redactSensitiveInfo) {
+                Text("发送前自动隐藏敏感信息（手机号 / 证件号 / 验证码 / 密码）")
+                    .font(.system(size: 13))
+                    .foregroundStyle(GTColor.primaryText)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            TextField(
+                "补充背景（选填，例如：对方是客户、想礼貌婉拒）",
+                text: $bindable.userNote
+            )
+            .textFieldStyle(GTFieldTextStyle())
+            .font(.system(size: 13))
+            .accessibilityLabel("补充聊天背景")
+
+            DisclosureGroup(isExpanded: $bindable.isTranscriptExpanded) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("可核对说话人标记，或补充未转文字的语音、表情包含义：")
+                        .font(.system(size: 12))
+                        .foregroundStyle(GTColor.secondaryText)
+                    TextEditor(text: $bindable.editableTranscript)
+                        .font(.system(size: 13))
+                        .lineSpacing(3)
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .frame(minHeight: 110, maxHeight: 180)
+                        .background(GTColor.fieldFill)
+                        .clipShape(RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
+                                .strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
+                        )
+                        .accessibilityLabel("提取的聊天文字")
+                }
+                .padding(.top, 6)
+            } label: {
+                Text(viewModel.hasManualTranscriptEdit ? "查看或校对提取的聊天记录（已手动修改）" : "查看或校对提取的聊天记录")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(GTColor.primaryText)
+            }
+
+            Text(viewModel.privacyBoundaryDescription)
+                .font(.system(size: 12))
+                .foregroundStyle(GTColor.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                viewModel.triggerAnalyze()
+            } label: {
+                HStack(spacing: GTSpacing.xSmall) {
+                    if viewModel.isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(viewModel.analyzeButtonTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity, minHeight: 24)
+            }
+            .buttonStyle(GTPrimaryPillButtonStyle())
+            .disabled(!viewModel.canAnalyze)
         }
     }
 
     private var emptyDropZone: some View {
         let shape = RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-        return VStack(spacing: GTSpacing.xxSmall) {
+        return VStack(spacing: 6) {
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.title2)
                 .foregroundStyle(isDropTargeted ? GTColor.accent : GTColor.secondaryText)
                 .accessibilityHidden(true)
-            Text("将 1～8 张微信聊天截图拖到这里，或使用上方按钮导入")
-                .font(GTType.secondary)
+            Text("将 1～8 张微信聊天截图拖到这里，或点击上方按钮导入")
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(GTColor.primaryText)
                 .multilineTextAlignment(.center)
             Text("支持 PNG / JPG / HEIC / TIFF / WebP；也可按 ⌘V 粘贴截图")
-                .font(GTType.caption)
+                .font(.system(size: 12))
                 .foregroundStyle(GTColor.secondaryText)
         }
         .frame(maxWidth: .infinity)
@@ -164,7 +383,7 @@ public struct WeChatChatAssistantView: View {
 
     private func screenshotTile(draft: WeChatScreenshotDraft, index: Int, total: Int) -> some View {
         let shape = RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-        return VStack(alignment: .leading, spacing: GTSpacing.xxSmall) {
+        return VStack(alignment: .leading, spacing: 4) {
             ZStack(alignment: .topLeading) {
                 Group {
                     if let thumbnail = draft.thumbnail {
@@ -181,12 +400,12 @@ public struct WeChatChatAssistantView: View {
                             )
                     }
                 }
-                .frame(width: 112, height: 84)
+                .frame(width: 112, height: 80)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
 
                 Text("#\(index + 1)")
-                    .font(GTType.caption.weight(.semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(GTColor.selectedSegmentText)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -195,14 +414,8 @@ public struct WeChatChatAssistantView: View {
                     .padding(4)
             }
 
-            Text(draft.displayName)
-                .font(GTType.caption)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(width: 112, alignment: .leading)
-
             Text(draft.status.badgeText)
-                .font(GTType.caption)
+                .font(.system(size: 12))
                 .foregroundStyle(statusColor(for: draft.status))
                 .lineLimit(1)
                 .frame(width: 112, alignment: .leading)
@@ -212,7 +425,7 @@ public struct WeChatChatAssistantView: View {
                     viewModel.moveScreenshot(id: draft.id, direction: -1)
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .frame(width: 24, height: 22)
                 }
                 .buttonStyle(GTSecondaryPillButtonStyle(compact: true))
@@ -223,7 +436,7 @@ public struct WeChatChatAssistantView: View {
                     viewModel.moveScreenshot(id: draft.id, direction: 1)
                 } label: {
                     Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .frame(width: 24, height: 22)
                 }
                 .buttonStyle(GTSecondaryPillButtonStyle(compact: true))
@@ -236,7 +449,7 @@ public struct WeChatChatAssistantView: View {
                     viewModel.removeScreenshot(id: draft.id)
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(GTSecondaryPillButtonStyle(compact: true))
@@ -264,76 +477,7 @@ public struct WeChatChatAssistantView: View {
         }
     }
 
-    // MARK: - Options & Context Card
-
-    private var optionsAndContextCard: some View {
-        @Bindable var bindable = viewModel
-        return GTSettingsCard {
-            Text("2. 隐私选项与上下文校对")
-                .font(GTType.cardTitle)
-                .foregroundStyle(GTColor.secondaryText)
-
-            GTSettingsToggleRow(
-                title: "发送前自动隐藏敏感信息",
-                isOn: $bindable.redactSensitiveInfo,
-                hint: "自动将手机号、身份证号、银行卡号、邮箱、验证码和密码替换为占位符"
-            )
-
-            TextField(
-                "补充背景（选填，例如：对方是客户、我想礼貌婉拒）",
-                text: $bindable.userNote
-            )
-            .textFieldStyle(GTFieldTextStyle())
-            .accessibilityLabel("补充聊天背景")
-            .accessibilityHint("可选填你与对方的关系或沟通目标，有助于生成更贴合语境的回复")
-
-            DisclosureGroup(isExpanded: $bindable.isTranscriptExpanded) {
-                VStack(alignment: .leading, spacing: GTSpacing.xxSmall) {
-                    Text("可在下方检查说话人标记（对方/我/群成员），或补充未转文字的语音与表情包含义：")
-                        .font(GTType.caption)
-                        .foregroundStyle(GTColor.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                    TextEditor(text: $bindable.editableTranscript)
-                        .font(GTType.secondary)
-                        .scrollContentBackground(.hidden)
-                        .padding(GTSpacing.xxSmall)
-                        .frame(minHeight: 110, maxHeight: 180)
-                        .background(GTColor.fieldFill)
-                        .clipShape(RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-                                .strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
-                        )
-                        .accessibilityLabel("提取的聊天文字")
-                }
-                .padding(.top, GTSpacing.xxSmall)
-            } label: {
-                Text(viewModel.hasManualTranscriptEdit ? "查看或校对提取的聊天记录（已手动修改）" : "查看或校对提取的聊天记录")
-                    .font(GTType.secondary.weight(.medium))
-                    .foregroundStyle(GTColor.primaryText)
-            }
-
-            HStack(spacing: GTSpacing.xSmall) {
-                Button {
-                    viewModel.triggerAnalyze()
-                } label: {
-                    HStack(spacing: GTSpacing.xSmall) {
-                        if viewModel.isBusy {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                        Text(viewModel.analyzeButtonTitle)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(GTPrimaryPillButtonStyle())
-                .disabled(!viewModel.canAnalyze)
-                .accessibilityHint("在本机提取聊天上下文并推断对方意图与回复建议")
-            }
-        }
-    }
-
-    // MARK: - Results Section
+    // MARK: - Results Section (Hero-First)
 
     @ViewBuilder
     private var resultsSection: some View {
@@ -342,25 +486,27 @@ public struct WeChatChatAssistantView: View {
             EmptyView()
         case .extractingOCR:
             GTSettingsCard {
-                HStack(spacing: GTSpacing.xSmall) {
+                HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("正在本机使用 Apple Vision 识别聊天文字、说话人与时间顺序，原图不会离开你的电脑…")
-                        .font(GTType.secondary)
+                    Text("正在本机识别聊天文字、说话人与时间顺序（自动过滤斜水印）…")
+                        .font(.system(size: 14))
                         .foregroundStyle(GTColor.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.vertical, 6)
             }
         case .analyzing:
             GTSettingsCard {
-                HStack(spacing: GTSpacing.xSmall) {
+                HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("正在结合聊天上下文谨慎推断对方意图，并拟定不同语气的回复建议…")
-                        .font(GTType.secondary)
+                    Text("正在结合上下文推断对方意图，并拟定 3 条回复建议…")
+                        .font(.system(size: 14))
                         .foregroundStyle(GTColor.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.vertical, 6)
             }
         case .failed(let message, let recoveryHint, let showsOpenSettings):
             failureCard(message: message, recoveryHint: recoveryHint, showsOpenSettings: showsOpenSettings)
@@ -375,18 +521,20 @@ public struct WeChatChatAssistantView: View {
         showsOpenSettings: Bool
     ) -> some View {
         GTSettingsCard {
-            HStack(alignment: .top, spacing: GTSpacing.xSmall) {
+            HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 16))
                     .foregroundStyle(GTColor.destructive)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: GTSpacing.xxSmall) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text(message)
-                        .font(GTType.body.weight(.semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(GTColor.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
                     if let recoveryHint, !recoveryHint.isEmpty {
                         Text(recoveryHint)
-                            .font(GTType.secondary)
+                            .font(.system(size: 13))
+                            .lineSpacing(3)
                             .foregroundStyle(GTColor.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -404,7 +552,7 @@ public struct WeChatChatAssistantView: View {
                             .buttonStyle(GTSecondaryPillButtonStyle())
                         }
                     }
-                    .padding(.top, GTSpacing.xxSmall)
+                    .padding(.top, 4)
                 }
             }
         }
@@ -412,116 +560,163 @@ public struct WeChatChatAssistantView: View {
 
     @ViewBuilder
     private func completedResults(_ result: ChatIntentAnalysisResult) -> some View {
-        // Always show explicit reference disclaimer at the top of analysis output.
-        disclaimerBanner(text: result.disclaimer)
-
         if !result.notices.isEmpty {
-            GTSettingsCard {
-                Text("分析前提与边界提示")
-                    .font(GTType.cardTitle)
-                    .foregroundStyle(GTColor.secondaryText)
-                ForEach(result.notices) { notice in
-                    HStack(alignment: .top, spacing: GTSpacing.xSmall) {
-                        Image(systemName: notice.severity == .warning ? "exclamationmark.circle" : "info.circle")
-                            .font(GTType.secondary)
-                            .foregroundStyle(notice.severity == .warning ? GTColor.starAccent : GTColor.accent)
-                            .accessibilityHidden(true)
-                        Text(notice.message)
-                            .font(GTType.caption)
-                            .foregroundStyle(GTColor.primaryText)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+            compactNoticesStrip(result.notices)
+        }
+
+        intentSummaryCard(result)
+        replySuggestionsCard(result)
+
+        // Calm footer disclaimer — always present without crowding the top.
+        Text(result.disclaimer)
+            .font(.system(size: 12))
+            .lineSpacing(3)
+            .foregroundStyle(GTColor.secondaryText)
+            .padding(.horizontal, 4)
+            .padding(.top, 2)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel("参考提示：\(result.disclaimer)")
+    }
+
+    private func compactNoticesStrip(_ notices: [ChatQualityNotice]) -> some View {
+        let shape = RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(notices) { notice in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: notice.severity == .warning ? "exclamationmark.circle.fill" : "info.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(notice.severity == .warning ? GTColor.starAccent : GTColor.accent)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    Text(notice.message)
+                        .font(.system(size: 13))
+                        .lineSpacing(3)
+                        .foregroundStyle(GTColor.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(reduceTransparency ? GTColor.sectionFill : GTColor.cardSurface)
+        .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(GTColor.hairline, lineWidth: GTControlMetrics.fieldStrokeWidth)
+        )
+    }
 
-        GTSettingsCard {
+    private func intentSummaryCard(_ result: ChatIntentAnalysisResult) -> some View {
+        @Bindable var bindable = viewModel
+        let totalDetails = result.keySignals.count + result.uncertainties.count
+        return GTSettingsCard {
             HStack(alignment: .center, spacing: GTSpacing.xSmall) {
-                Text("对方意图推断（参考）")
-                    .font(GTType.cardTitle)
-                    .foregroundStyle(GTColor.secondaryText)
+                Text("对方可能在想什么")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(GTColor.primaryText)
                 Spacer(minLength: GTSpacing.xSmall)
                 badge(text: result.conversationKind.displayTitle, tinted: false)
                 badge(text: "确定性：\(result.confidence.displayTitle)", tinted: result.confidence == .low)
             }
 
             Text(result.intentSummary)
-                .font(GTType.body)
+                .font(.system(size: 15))
+                .lineSpacing(5)
+                .foregroundStyle(GTColor.primaryText)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
 
-            if !result.keySignals.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("观察到的关键线索")
-                        .font(GTType.secondary.weight(.semibold))
-                        .foregroundStyle(GTColor.secondaryText)
-                    ForEach(Array(result.keySignals.enumerated()), id: \.offset) { _, signal in
-                        Text("• \(signal)")
-                            .font(GTType.secondary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.top, GTSpacing.xxSmall)
-            }
-
-            if !result.uncertainties.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("尚不确定的地方 / 缺失信息")
-                        .font(GTType.secondary.weight(.semibold))
+            if result.confidence == .low, !result.uncertainties.isEmpty, !viewModel.isDetailsExpanded {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 12))
                         .foregroundStyle(GTColor.starAccent)
-                    ForEach(Array(result.uncertainties.enumerated()), id: \.offset) { _, item in
-                        Text("• \(item)")
-                            .font(GTType.secondary)
-                            .foregroundStyle(GTColor.secondaryText)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                        .padding(.top, 3)
+                        .accessibilityHidden(true)
+                    Text("注意点：\(result.uncertainties.prefix(1).joined())")
+                        .font(.system(size: 13))
+                        .lineSpacing(3)
+                        .foregroundStyle(GTColor.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.top, GTSpacing.xxSmall)
+                .padding(.top, 2)
             }
-        }
 
-        GTSettingsCard {
-            Text("可直接使用的回复建议")
-                .font(GTType.cardTitle)
-                .foregroundStyle(GTColor.secondaryText)
+            if totalDetails > 0 {
+                Divider()
+                    .padding(.vertical, 2)
+                DisclosureGroup(isExpanded: $bindable.isDetailsExpanded) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !result.keySignals.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("关键线索")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(GTColor.primaryText)
+                                ForEach(Array(result.keySignals.enumerated()), id: \.offset) { _, signal in
+                                    Text("• \(signal)")
+                                        .font(.system(size: 13))
+                                        .lineSpacing(3)
+                                        .foregroundStyle(GTColor.secondaryText)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
 
-            ForEach(result.replySuggestions) { suggestion in
-                replySuggestionRow(suggestion)
+                        if !result.uncertainties.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("尚不确定的地方")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(GTColor.starAccent)
+                                ForEach(Array(result.uncertainties.enumerated()), id: \.offset) { _, item in
+                                    Text("• \(item)")
+                                        .font(.system(size: 13))
+                                        .lineSpacing(3)
+                                        .foregroundStyle(GTColor.secondaryText)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    Text("查看判断依据与注意点（共 \(totalDetails) 条）")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(GTColor.secondaryText)
+                }
             }
         }
     }
 
-    private func disclaimerBanner(text: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
-        return HStack(alignment: .top, spacing: GTSpacing.xSmall) {
-            Image(systemName: "info.circle.fill")
-                .font(GTType.secondary)
-                .foregroundStyle(GTColor.accent)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(GTType.caption)
-                .foregroundStyle(GTColor.primaryText)
-                .fixedSize(horizontal: false, vertical: true)
+    private func replySuggestionsCard(_ result: ChatIntentAnalysisResult) -> some View {
+        GTSettingsCard {
+            HStack(alignment: .center) {
+                Text("可直接发送的回复")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(GTColor.primaryText)
+                Spacer()
+                Text("点击右侧按钮即可复制")
+                    .font(.system(size: 12))
+                    .foregroundStyle(GTColor.secondaryText)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(result.replySuggestions) { suggestion in
+                    replySuggestionRow(suggestion)
+                }
+            }
+            .padding(.top, 2)
         }
-        .padding(.horizontal, GTSpacing.small)
-        .padding(.vertical, GTSpacing.xSmall)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(reduceTransparency ? GTColor.sectionFill : GTColor.accent.opacity(0.08))
-        .clipShape(shape)
-        .overlay(
-            shape.strokeBorder(GTColor.accent.opacity(0.25), lineWidth: GTControlMetrics.fieldStrokeWidth)
-        )
-        .accessibilityElement(children: .combine)
     }
 
     private func badge(text: String, tinted: Bool) -> some View {
         Text(text)
-            .font(GTType.caption.weight(.medium))
+            .font(.system(size: 12, weight: .medium))
             .foregroundStyle(tinted ? GTColor.starAccent : GTColor.secondaryText)
-            .padding(.horizontal, GTSpacing.xSmall)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
             .background(tinted ? GTColor.starBannerFill : GTColor.segmentTrack)
             .clipShape(Capsule())
     }
@@ -529,30 +724,41 @@ public struct WeChatChatAssistantView: View {
     private func replySuggestionRow(_ suggestion: ChatReplySuggestion) -> some View {
         let shape = RoundedRectangle(cornerRadius: GTRadius.row, style: .continuous)
         let isCopied = viewModel.copiedSuggestionID == suggestion.id
-        return VStack(alignment: .leading, spacing: GTSpacing.xxSmall) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: GTSpacing.xSmall) {
                 Text(suggestion.strategy)
-                    .font(GTType.secondary.weight(.semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(GTColor.primaryText)
                 badge(text: suggestion.tone, tinted: false)
                 Spacer(minLength: GTSpacing.xSmall)
-                Button(isCopied ? "已拷贝" : "复制") {
+                Button {
                     viewModel.copyReplySuggestion(suggestion)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(isCopied ? "已复制" : "复制")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
                 }
-                .buttonStyle(GTSecondaryPillButtonStyle(compact: true))
-                .accessibilityLabel(isCopied ? "已拷贝该条回复" : "复制\(suggestion.strategy)回复")
+                .buttonStyle(GTSecondaryPillButtonStyle())
+                .accessibilityLabel(isCopied ? "已复制该条回复" : "复制\(suggestion.strategy)回复")
             }
+
             Text(suggestion.replyText)
-                .font(GTType.body)
+                .font(.system(size: 15))
+                .lineSpacing(5)
                 .foregroundStyle(GTColor.primaryText)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+
             Text(suggestion.rationale)
-                .font(GTType.caption)
+                .font(.system(size: 13))
+                .lineSpacing(3)
                 .foregroundStyle(GTColor.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(GTSpacing.small)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(GTColor.fieldFill)
         .clipShape(shape)

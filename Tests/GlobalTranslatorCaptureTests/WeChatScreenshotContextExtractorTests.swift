@@ -151,6 +151,107 @@ struct WeChatScreenshotContextExtractorTests {
     }
 
     @Test
+    func filtersTiltedWatermarksAndPreservesHighConfidence() throws {
+        let page = WeChatOCRPageInput(
+            screenshotIndex: 1,
+            imageSize: CGSize(width: 1_200, height: 1_600),
+            observations: [
+                obs("策划案优化小组", x: 0.35, y: 0.90, w: 0.30, h: 0.03),
+                obs("你用文字去鞭打你那个牛马 AI 啊", x: 0.12, y: 0.72, w: 0.42, h: 0.035, confidence: 0.96, rotationDegrees: 0.2),
+                obs("邱显滋@亚声威格 7623", x: 0.30, y: 0.65, w: 0.28, h: 0.03, confidence: 0.35, rotationDegrees: 18.0),
+                obs("-坂 7623", x: 0.55, y: 0.52, w: 0.15, h: 0.03, confidence: 0.32, rotationDegrees: 17.5),
+                obs("好的，我马上处理一下。", x: 0.54, y: 0.45, w: 0.34, h: 0.035, confidence: 0.97, rotationDegrees: -0.1)
+            ]
+        )
+        let context = try WeChatScreenshotContextExtractor.buildContext(from: [page])
+        #expect(!context.formattedTranscript.contains("亚声威格"))
+        #expect(!context.formattedTranscript.contains("7623"))
+        #expect(!context.formattedTranscript.contains("-坂"))
+        #expect(context.screenshotReports.first?.status == .good)
+        #expect(!context.notices.contains { $0.kind == .lowOCRQuality })
+        #expect(context.messages.count == 2)
+    }
+
+    @Test
+    func filtersLowContrastBackgroundWatermarks() throws {
+        // Synthesize white canvas with a dark message band on top and a faint grey watermark band below.
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 400,
+            height: 400,
+            bitsPerComponent: 8,
+            bytesPerRow: 400 * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 400))
+        // Dark crisp text stroke region (Vision y in [0.65, 0.75]).
+        ctx.setFillColor(red: 0.12, green: 0.12, blue: 0.12, alpha: 1)
+        ctx.fill(CGRect(x: 60, y: 270, width: 120, height: 20))
+        // Very faint watermark stroke region (Vision y in [0.35, 0.45]).
+        ctx.setFillColor(red: 0.92, green: 0.92, blue: 0.92, alpha: 1)
+        ctx.fill(CGRect(x: 100, y: 150, width: 120, height: 20))
+        let image = try #require(ctx.makeImage())
+
+        let strongContrast = WeChatScreenshotContextExtractor.sampleInkContrast(
+            in: image,
+            normalizedBox: CGRect(x: 0.12, y: 0.65, width: 0.36, height: 0.10)
+        )
+        let faintContrast = WeChatScreenshotContextExtractor.sampleInkContrast(
+            in: image,
+            normalizedBox: CGRect(x: 0.22, y: 0.35, width: 0.36, height: 0.10)
+        )
+        #expect(strongContrast > 0.70)
+        #expect(faintContrast < 0.14)
+
+        let page = WeChatOCRPageInput(
+            screenshotIndex: 1,
+            imageSize: CGSize(width: 400, height: 400),
+            observations: [
+                obs("清晰消息正文", x: 0.12, y: 0.65, w: 0.36, h: 0.10, confidence: 0.95),
+                obs("亚声威格", x: 0.22, y: 0.35, w: 0.36, h: 0.10, confidence: 0.80)
+            ],
+            inkContrastSampler: { box in
+                WeChatScreenshotContextExtractor.sampleInkContrast(in: image, normalizedBox: box)
+            }
+        )
+        let context = try WeChatScreenshotContextExtractor.buildContext(from: [page])
+        #expect(!context.formattedTranscript.contains("亚声威格"))
+        #expect(context.formattedTranscript.contains("清晰消息正文"))
+    }
+
+    @Test
+    func detectsWeComBlueBubbleAndGroupChatWithLongNicknameAndAtMention() throws {
+        let blueImage = try #require(makeSolidColorImage(width: 200, height: 100, r: 0.78, g: 0.89, b: 0.99))
+        let tone = WeChatScreenshotContextExtractor.sampleBubbleTone(
+            in: blueImage,
+            normalizedBox: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)
+        )
+        #expect(tone == .blueMe)
+
+        let page = WeChatOCRPageInput(
+            screenshotIndex: 1,
+            imageSize: CGSize(width: 1_200, height: 1_600),
+            observations: [
+                obs("郭世聪 (Michael-北座)", x: 0.12, y: 0.74, w: 0.30, h: 0.025),
+                obs("@邱显滋 你让他导出一个空白模板，还有制作视频脚本 ppt 的 skill 发给我", x: 0.12, y: 0.68, w: 0.45, h: 0.032),
+                obs("好的，我马上发给你", x: 0.56, y: 0.54, w: 0.32, h: 0.032)
+            ],
+            bubbleToneSampler: { box in
+                box.minX >= 0.50 ? .blueMe : .neutral
+            }
+        )
+        let context = try WeChatScreenshotContextExtractor.buildContext(from: [page])
+        #expect(context.conversationKind == .group)
+        #expect(context.messages.count == 2)
+        #expect(context.messages[0].role == .groupMember(name: "郭世聪 (Michael-北座)"))
+        #expect(context.messages[1].role == .me)
+        #expect(context.notices.contains { $0.kind == .groupChatDetected })
+    }
+
+    @Test
     func throwsWhenAllScreenshotsFailOrHaveNoText() async {
         let failingExtractor = WeChatScreenshotContextExtractor(recognizer: ThrowingOCRRecognizer())
         guard let image = makeSolidColorImage(width: 240, height: 480, r: 1, g: 1, b: 1) else {
@@ -173,12 +274,14 @@ struct WeChatScreenshotContextExtractorTests {
         y: CGFloat,
         w: CGFloat,
         h: CGFloat,
-        confidence: Float = 0.95
+        confidence: Float = 0.95,
+        rotationDegrees: Float? = nil
     ) -> VisionTextObservation {
         VisionTextObservation(
             text: text,
             boundingBox: CGRect(x: x, y: y, width: w, height: h),
-            confidence: confidence
+            confidence: confidence,
+            rotationDegrees: rotationDegrees
         )
     }
 
