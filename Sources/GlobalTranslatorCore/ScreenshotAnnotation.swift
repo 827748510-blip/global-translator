@@ -83,6 +83,7 @@ public struct ScreenshotAnnotationItem: Identifiable, Equatable, Sendable {
 public enum ScreenshotSelectionAction: String, Equatable, Sendable {
     case translate
     case extractText
+    case analyzeIntent
     case copyImage
     case saveImage
     case saveImageAs

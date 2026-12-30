@@ -59,6 +59,7 @@ public final class ScreenshotTranslateController {
     public var lastHotkeyError: String?
     public var onOpenSettings: (() -> Void)?
     public var onOptimizeModeChange: ((PromptOptimizeMode) -> Void)?
+    public var onAnalyzeIntent: ((CGImage) -> Void)?
     public var isPopoverVisible: Bool { popover.isVisible }
     public var isTranslatedImageVisible: Bool { translatedImagePresenter.isVisible }
     public var isSelectingRegion: Bool { selector.isSelecting }
@@ -724,6 +725,19 @@ public final class ScreenshotTranslateController {
                 captureMS: captureMS,
                 pipelineStartedAt: pipelineStartedAt
             )
+            return
+
+        case .analyzeIntent:
+            logger.event("screenshot_intent_requested", fields: [:])
+            if let onAnalyzeIntent {
+                onAnalyzeIntent(cleanImage)
+            } else {
+                presentFailure(
+                    original: "",
+                    message: WeChatChatAnalysisSupport.serviceUnavailableCopy,
+                    screenFrame: rect
+                )
+            }
             return
 
         case .translate:

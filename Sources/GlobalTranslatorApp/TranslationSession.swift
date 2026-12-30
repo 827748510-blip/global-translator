@@ -1792,3 +1792,72 @@ private actor SelectionStreamAccumulator {
         return prefix + SelectionTranslateSupport.chunkJoinSeparator + trimmedCurrent
     }
 }
+
+@MainActor
+public protocol WeChatChatAnalyzing: AnyObject {
+    func analyzeWeChatChat(
+        transcript: String,
+        conversationKind: ChatConversationKind,
+        chatTitle: String?,
+        notices: [ChatQualityNotice],
+        userNote: String?
+    ) async throws -> ChatIntentAnalysisResult
+}
+
+extension TranslationSession: WeChatChatAnalyzing {
+    public func analyzeWeChatChat(
+        transcript: String,
+        conversationKind: ChatConversationKind,
+        chatTitle: String?,
+        notices: [ChatQualityNotice],
+        userNote: String?
+    ) async throws -> ChatIntentAnalysisResult {
+        try await TranslationPriorityContext.$current.withValue(.high) {
+            try ensureSelectionCaptureAllowed()
+            guard let coordinator = selectionCoordinator else {
+                throw WeChatChatAnalysisError.serviceUnavailable
+            }
+            let activeBackend = backend
+            let activeModel = model
+            await coordinator.selectBackend(kind: activeBackend, modelIdentifier: activeModel)
+            try ensureSelectionCaptureAllowed()
+
+            let system = WeChatChatAnalysisInstructions.system()
+            let user = WeChatChatAnalysisInstructions.userContent(
+                transcript: transcript,
+                conversationKind: conversationKind,
+                chatTitle: chatTitle,
+                notices: notices,
+                userNote: userNote
+            )
+            let maxTokens = WeChatChatAnalysisInstructions.suggestedMaxTokens(
+                forTranscriptCharacters: transcript.count,
+                isLocal: activeBackend == .local
+            )
+            let options = PlainCompletionOptions(temperature: 0.35, maxTokens: maxTokens)
+
+            // Never persist or cache chat transcripts or analysis outputs.
+            let raw = try await coordinator.completePlain(
+                system: system,
+                user: user,
+                backend: activeBackend,
+                options: options
+            )
+            try Task.checkCancellation()
+            try ensureSelectionCaptureAllowed()
+
+            let result = try WeChatChatAnalysisParser.parse(
+                rawResponse: raw,
+                conversationKind: conversationKind,
+                baseNotices: notices
+            )
+            logger.event("wechat_chat_analysis_completed", fields: [
+                "backend": activeBackend.rawValue,
+                "confidence": result.confidence.rawValue,
+                "suggestions": String(result.replySuggestions.count),
+                "fallback": result.usedFallbackFormat ? "true" : "false"
+            ])
+            return result
+        }
+    }
+}

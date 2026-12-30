@@ -1608,6 +1608,7 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
             onSave: { [weak self] in self?.confirmSelection(action: .saveImage) },
             onCopy: { [weak self] in self?.confirmSelection(action: .copyImage) },
             onExtractText: { [weak self] in self?.confirmSelection(action: .extractText) },
+            onAnalyzeIntent: { [weak self] in self?.confirmSelection(action: .analyzeIntent) },
             onTranslate: { [weak self] in self?.confirmSelection(action: .translate) }
         )
         let hosting = NSHostingView(rootView: view)
@@ -1916,6 +1917,9 @@ public final class RegionSelectionOverlayController: RegionSelectionPresenting {
                 return true
             case "e":
                 confirmSelection(action: .extractText)
+                return true
+            case "i":
+                confirmSelection(action: .analyzeIntent)
                 return true
             case "c":
                 confirmSelection(action: .copyImage)

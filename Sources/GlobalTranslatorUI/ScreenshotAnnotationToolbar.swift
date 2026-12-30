@@ -171,6 +171,7 @@ struct ScreenshotAnnotationToolbarView: View {
     var onSave: () -> Void
     var onCopy: () -> Void
     var onExtractText: () -> Void = {}
+    var onAnalyzeIntent: () -> Void = {}
     var onTranslate: () -> Void
 
     private var effectiveReduceTransparency: Bool {
@@ -275,6 +276,13 @@ struct ScreenshotAnnotationToolbarView: View {
                 isPrimary: false,
                 hint: "仅识别并提取原图文字到剪贴板 (⌘E)",
                 action: onExtractText
+            )
+            actionPillButton(
+                title: "意图理解",
+                systemImage: "bubble.left.and.text.bubble.right",
+                isPrimary: false,
+                hint: "识别聊天截图上下文，推断对方意图并生成回复建议 (⌘I)",
+                action: onAnalyzeIntent
             )
             actionPillButton(
                 title: "翻译",
