@@ -26,6 +26,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
     var session: TranslationSession?
     var selectionTranslate: SelectionTranslateController?
     var screenshotTranslate: ScreenshotTranslateController?
+    var weChatChatAnalyzer: WeChatChatAnalyzerController?
     var hotkeyRecordingMonitor: Any?
     var callbackBox: WindowCallbackBox?
     var automaticRequestToken: UInt64 = 0
@@ -141,6 +142,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         makeSession()
         makeSelectionTranslate()
         makeScreenshotTranslate()
+        makeWeChatChatAnalyzer()
         makeVideoASR()
         startExtensionBridge()
         if configurationLoadFailed {
@@ -201,6 +203,8 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         cancelScreenshotHotkeyRecording()
         screenshotTranslate?.stopHotkey()
         screenshotTranslate = nil
+        weChatChatAnalyzer?.stop()
+        weChatChatAnalyzer = nil
         videoASR?.stop()
         videoASR = nil
         bridgeServer?.stop()
@@ -259,6 +263,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         viewModel.copyScreenshotImage = configuration.copyScreenshotImage
         viewModel.screenshotSaveDirectory = configuration.screenshotSaveDirectory
         viewModel.screenshotTranslateHotkey = configuration.screenshotTranslateHotkey
+        weChatChatAnalyzer?.setBackend(configuration.backend)
         viewModel.deepSeekModel = AppConfiguration.resolvedDeepSeekModel(configuration.deepSeekModel)
         viewModel.permissionSnapshot = components.permissionController.snapshot
         viewModel.keyConfigured = configuration.deepSeekAPIKeyConfigured
@@ -412,6 +417,14 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
             let missingPermission = !(self?.components.permissionController.snapshot.screenCaptureAuthorized ?? true)
             self?.openSettingsForRecovery(preferPermissions: missingPermission)
         }
+        controller.onAnalyzeIntent = { [weak self] image in
+            guard let self else { return }
+            if self.weChatChatAnalyzer == nil {
+                self.makeWeChatChatAnalyzer()
+            }
+            self.weChatChatAnalyzer?.setBackend(self.configuration.backend)
+            self.weChatChatAnalyzer?.presentAndAnalyzeCapturedScreenshot(image)
+        }
         controller.startHotkey()
         if let message = controller.lastHotkeyError, !message.isEmpty {
             viewModel.screenshotHotkeyConflictMessage = message
@@ -427,6 +440,31 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
             let urlReady = (try? EndpointValidator.validateLocalBaseURL(configuration.localBaseURL)) != nil
             return modelReady && urlReady ? .ready : .localNotReady
         }
+    }
+
+    func makeWeChatChatAnalyzer() {
+        guard weChatChatAnalyzer == nil else { return }
+        let controller = WeChatChatAnalyzerController(
+            presenter: components.weChatChatPresenterFactory(),
+            extractor: WeChatScreenshotContextExtractor(),
+            analyzer: { [weak self] in self?.session },
+            backendReadiness: { [weak self] in
+                self?.screenshotBackendReadiness() ?? .localNotReady
+            },
+            regionSelector: components.regionSelectorFactory(),
+            regionCapturer: components.regionCapturerFactory(),
+            permissions: components.permissionController,
+            logger: components.logger,
+            requestScreenCapture: { [weak self] in
+                _ = self?.components.permissionController.requestScreenCapturePermission()
+                self?.refreshPermissions()
+            }
+        )
+        controller.setBackend(configuration.backend)
+        controller.onOpenSettings = { [weak self] in
+            self?.openSettingsForRecovery(preferPermissions: false)
+        }
+        weChatChatAnalyzer = controller
     }
 
     func makeVideoASR() {
@@ -490,6 +528,7 @@ public final class ApplicationController: NSObject, ApplicationControlling, Sett
         if selectionTranslate?.isPopoverVisible == true { return true }
         if screenshotTranslate?.isPopoverVisible == true { return true }
         if screenshotTranslate?.isTranslatedImageVisible == true { return true }
+        if weChatChatAnalyzer?.isVisible == true { return true }
         return false
     }
 

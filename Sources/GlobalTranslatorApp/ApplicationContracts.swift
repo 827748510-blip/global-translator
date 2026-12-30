@@ -509,6 +509,7 @@ public typealias RegionSelectorFactory = @MainActor () -> any RegionSelectionPre
 public typealias RegionCapturerFactory = @MainActor () -> any RegionScreenCapturing
 public typealias RegionOCRFactory = @MainActor () -> any RegionTextRecognizing
 public typealias ScreenshotTranslatedImagePresenterFactory = @MainActor () -> any ScreenshotTranslatedImagePresenting
+public typealias WeChatChatPresenterFactory = @MainActor () -> any WeChatChatAssistantPresenting
 public typealias HotkeyRegistrarFactory = @MainActor () -> any HotkeyRegistering
 public typealias CoordinatorFactory = @Sendable ([any TranslationBackend], EngineEventSink?) -> any TranslationCoordinating
 public typealias SchedulerFactory = @MainActor (
@@ -539,6 +540,7 @@ public struct ApplicationControllerComponents {
     public let hotkeyRegistrarFactory: HotkeyRegistrarFactory
     public let screenshotPopoverFactory: SelectionPopoverFactory
     public let screenshotTranslatedImagePresenterFactory: ScreenshotTranslatedImagePresenterFactory
+    public let weChatChatPresenterFactory: WeChatChatPresenterFactory
     public let coordinatorFactory: CoordinatorFactory
     public let schedulerFactory: SchedulerFactory
     public let logger: any AppRuntimeLogger
@@ -564,6 +566,7 @@ public struct ApplicationControllerComponents {
         hotkeyRegistrarFactory: @escaping HotkeyRegistrarFactory = { NullHotkeyRegistrar() },
         screenshotPopoverFactory: @escaping SelectionPopoverFactory = { NullSelectionPopover() },
         screenshotTranslatedImagePresenterFactory: @escaping ScreenshotTranslatedImagePresenterFactory = { NullScreenshotTranslatedImagePresenter() },
+        weChatChatPresenterFactory: @escaping WeChatChatPresenterFactory = { NullWeChatChatPresenter() },
         coordinatorFactory: @escaping CoordinatorFactory,
         schedulerFactory: @escaping SchedulerFactory,
         logger: any AppRuntimeLogger,
@@ -587,6 +590,7 @@ public struct ApplicationControllerComponents {
         self.hotkeyRegistrarFactory = hotkeyRegistrarFactory
         self.screenshotPopoverFactory = screenshotPopoverFactory
         self.screenshotTranslatedImagePresenterFactory = screenshotTranslatedImagePresenterFactory
+        self.weChatChatPresenterFactory = weChatChatPresenterFactory
         self.coordinatorFactory = coordinatorFactory
         self.schedulerFactory = schedulerFactory
         self.logger = logger

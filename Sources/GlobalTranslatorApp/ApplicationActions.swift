@@ -293,6 +293,7 @@ extension ApplicationController {
         viewModel.keyConfigured = configuration.deepSeekAPIKeyConfigured
         selectionTranslate?.setBackend(kind)
         screenshotTranslate?.setBackend(kind)
+        weChatChatAnalyzer?.setBackend(kind)
         Task { await previousSession?.clearCache() }
         rebuildSession()
         queueSave()

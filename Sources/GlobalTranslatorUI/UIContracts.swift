@@ -135,6 +135,35 @@ extension TranslationError: UISafeError {
     }
 }
 
+extension WeChatChatAnalysisError: UISafeError {
+    public var uiSafeDescription: String {
+        switch self {
+        case .noScreenshots:
+            return "请先添加至少一张微信聊天截图"
+        case .tooManyScreenshots:
+            return WeChatChatAnalysisSupport.tooManyScreenshotsCopy
+        case .invalidImageFile:
+            return WeChatChatAnalysisSupport.invalidImageFileCopy
+        case .imageTooLarge:
+            return WeChatChatAnalysisSupport.imageTooLargeCopy
+        case .ocrFailed:
+            return WeChatChatAnalysisSupport.ocrFailedCopy
+        case .noReadableChatContent:
+            return WeChatChatAnalysisSupport.noReadableChatContentCopy
+        case .backendMissingCloudKey:
+            return WeChatChatAnalysisSupport.missingCloudKeyCopy
+        case .backendLocalNotReady:
+            return WeChatChatAnalysisSupport.localBackendNotReadyCopy
+        case .serviceUnavailable:
+            return WeChatChatAnalysisSupport.serviceUnavailableCopy
+        case .emptyModelResponse:
+            return WeChatChatAnalysisSupport.emptyModelResponseCopy
+        case .cancelled:
+            return ""
+        }
+    }
+}
+
 extension BackendHealthStatus {
     /// Fixed Chinese text for non-healthy statuses; raw backend messages are
     /// only shown for healthy results.

@@ -307,7 +307,7 @@ struct ScreenshotTranslateSection: View {
                 }
             }
 
-            Text("拖选屏幕区域后可标注、保存（⌘S / ⇧⌘S 另存为）或本机识别文字并翻译；需要屏幕录制权限。")
+            Text("拖选屏幕区域后可标注、保存（⌘S / ⇧⌘S 另存为）、本机识别文字翻译，或点击“意图理解”分析微信聊天并生成回复建议；需要屏幕录制权限。")
                 .font(GTType.caption)
                 .foregroundStyle(GTColor.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)

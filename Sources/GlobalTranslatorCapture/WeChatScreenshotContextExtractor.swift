@@ -1,0 +1,917 @@
+import CoreGraphics
+import Foundation
+
+public enum WeChatBubbleTone: String, Codable, Equatable, Sendable {
+    case greenMe
+    case neutral
+    case unknown
+}
+
+public struct WeChatOCRPageInput: Sendable {
+    public let screenshotIndex: Int
+    public let imageSize: CGSize
+    public let observations: [VisionTextObservation]
+    public let ocrFailed: Bool
+    /// Optional tone hint keyed by the index in `observations` (after reading order) or normalized box matching.
+    public let bubbleToneSampler: (@Sendable (CGRect) -> WeChatBubbleTone)?
+
+    public init(
+        screenshotIndex: Int,
+        imageSize: CGSize,
+        observations: [VisionTextObservation],
+        ocrFailed: Bool = false,
+        bubbleToneSampler: (@Sendable (CGRect) -> WeChatBubbleTone)? = nil
+    ) {
+        self.screenshotIndex = screenshotIndex
+        self.imageSize = imageSize
+        self.observations = observations
+        self.ocrFailed = ocrFailed
+        self.bubbleToneSampler = bubbleToneSampler
+    }
+}
+
+public protocol WeChatScreenshotExtracting: Sendable {
+    func extractContext(from images: [CGImage]) async throws -> ChatConversationContext
+}
+
+public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting, @unchecked Sendable {
+    public let recognizer: any VisionTextRecognizing
+    public let maximumDimension: Int
+    public let lowConfidenceThreshold: Float
+
+    private static let groupTitleRegex = try! NSRegularExpression(pattern: #"[\(（]\s*\d+\s*[\)）]\s*$"#)
+    private static let timeOnlyRegex = try! NSRegularExpression(pattern: #"^\d{1,2}:\d{2}$"#)
+    private static let dateTimeRegex = try! NSRegularExpression(
+        pattern: #"(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日|\d{4}[-/]\d{1,2}[-/]\d{1,2}).{0,8}\d{1,2}:\d{2}|(?:上午|下午|晚上|凌晨|中午)\s*\d{1,2}:\d{2}"#
+    )
+    private static let voiceDurationRegex = try! NSRegularExpression(pattern: #"^(\d{1,3})\s*["”″'']$"#)
+    private static let voiceBracketRegex = try! NSRegularExpression(pattern: #"\[语音\]|语音转文字失败|转文字失败"#)
+    private static let atMentionRegex = try! NSRegularExpression(pattern: #"@[^\s@，。,；;：:]{1,16}"#)
+    private static let digitsOnlyRegex = try! NSRegularExpression(pattern: #"^\d+$"#)
+    private static let punctuationOnlyChars = CharacterSet.whitespacesAndNewlines
+        .union(.punctuationCharacters)
+        .union(.symbols)
+
+    private static let navNoiseTokens: Set<String> = [
+        "<", "〈", "‹", "←", "返回", "...", "…", "•••", "···", "+", "更多"
+    ]
+    private static let inputChromePhrases: [String] = [
+        "按住 说话", "按住说话", "发送", "发消息", "输入消息", "微信输入法", "语音输入", "取消"
+    ]
+    private static let systemPhrases: [String] = [
+        "撤回了一条消息", "拍了拍", "开启了朋友验证", "以上是打招呼的内容",
+        "你们已经是好友", "加入了群聊", "移出了群聊", "修改群名为", "邀请你加入",
+        "当前群聊人数较多"
+    ]
+
+    public init(
+        recognizer: any VisionTextRecognizing = VisionFrameworkRecognizer(
+            recognitionLanguages: ScreenshotTranslateSupport.recognitionLanguages
+        ),
+        maximumDimension: Int = 2_560,
+        lowConfidenceThreshold: Float = 0.60
+    ) {
+        self.recognizer = recognizer
+        self.maximumDimension = max(256, maximumDimension)
+        self.lowConfidenceThreshold = min(max(lowConfidenceThreshold, 0), 1)
+    }
+
+    public func extractContext(from images: [CGImage]) async throws -> ChatConversationContext {
+        guard !images.isEmpty else {
+            throw WeChatChatAnalysisError.noScreenshots
+        }
+        guard images.count <= WeChatChatAnalysisSupport.maxScreenshots else {
+            throw WeChatChatAnalysisError.tooManyScreenshots
+        }
+
+        var pages: [WeChatOCRPageInput] = []
+        pages.reserveCapacity(images.count)
+
+        for (offset, image) in images.enumerated() {
+            try Task.checkCancellation()
+            let index = offset + 1
+            let ocrImage = CGImageUtilities.downsample(image, maximumDimension: maximumDimension) ?? image
+            let imageSize = CGSize(width: ocrImage.width, height: ocrImage.height)
+            let sendable = SendableChatImage(image: ocrImage)
+            do {
+                let observations = try await recognizeObservations(from: ocrImage)
+                pages.append(WeChatOCRPageInput(
+                    screenshotIndex: index,
+                    imageSize: imageSize,
+                    observations: observations,
+                    ocrFailed: false,
+                    bubbleToneSampler: { normalizedBox in
+                        Self.sampleBubbleTone(in: sendable.image, normalizedBox: normalizedBox)
+                    }
+                ))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                pages.append(WeChatOCRPageInput(
+                    screenshotIndex: index,
+                    imageSize: imageSize,
+                    observations: [],
+                    ocrFailed: true
+                ))
+            }
+        }
+
+        return try Self.buildContext(
+            from: pages,
+            lowConfidenceThreshold: lowConfidenceThreshold
+        )
+    }
+
+    public static func buildContext(
+        from pages: [WeChatOCRPageInput],
+        lowConfidenceThreshold: Float = 0.60
+    ) throws -> ChatConversationContext {
+        guard !pages.isEmpty else {
+            throw WeChatChatAnalysisError.noScreenshots
+        }
+
+        var allMessages: [ChatMessageSegment] = []
+        var reports: [ChatScreenshotExtractionReport] = []
+        var detectedTitle: String?
+        var isGroupByTitle = false
+        var failedIndices: [Int] = []
+        var lowConfidenceIndices: [Int] = []
+        var anyOCRException = false
+        var overlapMergedTotal = 0
+        var lastPageMessages: [ChatMessageSegment] = []
+        var hasSeenPreviousSuccess = false
+
+        for page in pages.sorted(by: { $0.screenshotIndex < $1.screenshotIndex }) {
+            if page.ocrFailed {
+                anyOCRException = true
+                failedIndices.append(page.screenshotIndex)
+                reports.append(ChatScreenshotExtractionReport(
+                    screenshotIndex: page.screenshotIndex,
+                    status: .failed,
+                    averageConfidence: 0,
+                    messageCount: 0,
+                    failureNote: "识别过程出错，未能读取文字。"
+                ))
+                continue
+            }
+
+            let isTooSmall = page.imageSize.width > 0 && page.imageSize.height > 0
+                && (page.imageSize.width < 120 || page.imageSize.height < 120)
+            let parsed = parsePage(page)
+
+            if detectedTitle == nil, let title = parsed.chatTitle {
+                detectedTitle = title
+            }
+            if parsed.isGroupByTitle {
+                isGroupByTitle = true
+            }
+
+            if parsed.messages.isEmpty {
+                failedIndices.append(page.screenshotIndex)
+                reports.append(ChatScreenshotExtractionReport(
+                    screenshotIndex: page.screenshotIndex,
+                    status: isTooSmall ? .tooSmall : .empty,
+                    averageConfidence: parsed.averageConfidence,
+                    messageCount: 0,
+                    failureNote: isTooSmall ? "截图尺寸过小，未能提取聊天文字。" : "未识别到可用聊天气泡。"
+                ))
+                continue
+            }
+
+            var pageMessages = parsed.messages
+            if hasSeenPreviousSuccess && !lastPageMessages.isEmpty {
+                let overlap = findOverlapLength(previous: lastPageMessages, current: pageMessages)
+                if overlap > 0 {
+                    pageMessages = Array(pageMessages.dropFirst(overlap))
+                    overlapMergedTotal += overlap
+                }
+            }
+
+            let isLowQuality = parsed.averageConfidence < lowConfidenceThreshold
+                || parsed.lowConfidenceRatio >= 0.40
+            if isLowQuality {
+                lowConfidenceIndices.append(page.screenshotIndex)
+            }
+            reports.append(ChatScreenshotExtractionReport(
+                screenshotIndex: page.screenshotIndex,
+                status: isLowQuality ? .lowConfidence : .good,
+                averageConfidence: parsed.averageConfidence,
+                messageCount: parsed.messages.count,
+                failureNote: isLowQuality ? "部分文字置信度偏低，建议核对。" : nil
+            ))
+
+            if !parsed.messages.isEmpty {
+                lastPageMessages = parsed.messages
+                hasSeenPreviousSuccess = true
+            }
+            allMessages.append(contentsOf: pageMessages)
+        }
+
+        if allMessages.isEmpty {
+            if anyOCRException {
+                throw WeChatChatAnalysisError.ocrFailed
+            }
+            throw WeChatChatAnalysisError.noReadableChatContent
+        }
+
+        let conversationKind = inferConversationKind(
+            isGroupByTitle: isGroupByTitle,
+            messages: allMessages
+        )
+
+        var notices: [ChatQualityNotice] = []
+        if !failedIndices.isEmpty {
+            notices.append(ChatQualityNotice(
+                kind: .partialOCRFailure,
+                severity: .warning,
+                message: WeChatChatAnalysisSupport.partialOCRFailureCopy(indices: failedIndices)
+            ))
+        }
+        if !lowConfidenceIndices.isEmpty {
+            notices.append(ChatQualityNotice(
+                kind: .lowOCRQuality,
+                severity: .warning,
+                message: WeChatChatAnalysisSupport.lowOCRQualityNoticeCopy
+            ))
+        }
+        if overlapMergedTotal > 0 {
+            notices.append(ChatQualityNotice(
+                kind: .screenshotOverlapMerged,
+                severity: .info,
+                message: WeChatChatAnalysisSupport.overlapMergedCopy(count: overlapMergedTotal)
+            ))
+        }
+        if conversationKind == .group {
+            notices.append(ChatQualityNotice(
+                kind: .groupChatDetected,
+                severity: .info,
+                message: WeChatChatAnalysisSupport.groupChatDetectedNoticeCopy
+            ))
+        }
+        let hasNonText = allMessages.contains { !$0.nonTextMarkers.isEmpty }
+        if hasNonText {
+            notices.append(ChatQualityNotice(
+                kind: .missingNonTextContent,
+                severity: .warning,
+                message: WeChatChatAnalysisSupport.missingNonTextContentNoticeCopy
+            ))
+        }
+        if isContextInsufficient(allMessages) {
+            notices.append(ChatQualityNotice(
+                kind: .insufficientContext,
+                severity: .warning,
+                message: WeChatChatAnalysisSupport.insufficientContextNoticeCopy
+            ))
+        }
+
+        let transcript = formatTranscript(messages: allMessages, chatTitle: detectedTitle)
+        return ChatConversationContext(
+            chatTitle: detectedTitle,
+            conversationKind: conversationKind,
+            messages: allMessages,
+            screenshotReports: reports,
+            notices: notices,
+            overlapDeduplicatedCount: overlapMergedTotal,
+            formattedTranscript: transcript
+        )
+    }
+
+    public static func sampleBubbleTone(in image: CGImage, normalizedBox: CGRect) -> WeChatBubbleTone {
+        guard image.width >= 16, image.height >= 16 else { return .unknown }
+        let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let clamped = normalizedBox.standardized.intersection(unit)
+        guard !clamped.isNull, !clamped.isEmpty else { return .unknown }
+
+        // Expand slightly around the OCR box to capture the chat bubble background pixels.
+        let expanded = clamped.insetBy(dx: -0.02, dy: -0.012).intersection(unit)
+        let pixelRect = CGRect(
+            x: expanded.minX * CGFloat(image.width),
+            y: expanded.minY * CGFloat(image.height),
+            width: expanded.width * CGFloat(image.width),
+            height: expanded.height * CGFloat(image.height)
+        )
+        guard let cropped = CGImageUtilities.crop(image, rectInLowerLeftPixels: pixelRect) else {
+            return .unknown
+        }
+
+        let sampleSide = 12
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: sampleSide,
+            height: sampleSide,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleSide * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return .unknown }
+        context.interpolationQuality = .low
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: sampleSide, height: sampleSide))
+        guard let data = context.data else { return .unknown }
+
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        let totalPixels = sampleSide * sampleSide
+        var greenHits = 0
+        var validSamples = 0
+        for index in 0..<totalPixels {
+            let offset = index * 4
+            let r = Float(bytes[offset]) / 255.0
+            let g = Float(bytes[offset + 1]) / 255.0
+            let b = Float(bytes[offset + 2]) / 255.0
+            let a = Float(bytes[offset + 3]) / 255.0
+            guard a > 0.5 else { continue }
+            validSamples += 1
+            // WeChat Light bubble (#95EC69) and Dark bubble (#2B9E5B / #3EB575).
+            if g > r + 0.08 && g > b + 0.08 && g > 0.35 {
+                greenHits += 1
+            }
+        }
+        guard validSamples > 0 else { return .unknown }
+        let ratio = Float(greenHits) / Float(validSamples)
+        return ratio >= 0.22 ? .greenMe : .neutral
+    }
+
+    // MARK: - Private helpers
+
+    private func recognizeObservations(from image: CGImage) async throws -> [VisionTextObservation] {
+        let initial = try await recognizer.recognize(image: image, level: .accurate)
+        if !initial.isEmpty {
+            return initial
+        }
+        guard max(image.width, image.height) < 1_600,
+              image.width >= 8,
+              image.height >= 8,
+              let padded = CGImageUtilities.paddedForOCRWithLayout(image) else {
+            return initial
+        }
+        let retry = try await recognizer.recognize(image: padded.image, level: .accurate)
+        return retry.compactMap { obs in
+            guard let mapped = ScreenshotOCRAssembler.remapBoundingBox(
+                obs.boundingBox,
+                fromContentRect: padded.contentNormalizedRect
+            ) else {
+                return nil
+            }
+            return VisionTextObservation(
+                text: obs.text,
+                boundingBox: mapped,
+                confidence: obs.confidence
+            )
+        }
+    }
+
+    private struct PageParseOutput {
+        let chatTitle: String?
+        let isGroupByTitle: Bool
+        let messages: [ChatMessageSegment]
+        let averageConfidence: Float
+        let lowConfidenceRatio: Float
+    }
+
+    private struct TextBlock {
+        var text: String
+        var box: CGRect
+        var lineCount: Int
+        var confidence: Float
+        var tone: WeChatBubbleTone
+    }
+
+    private static func parsePage(_ page: WeChatOCRPageInput) -> PageParseOutput {
+        let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let cleaned: [VisionTextObservation] = page.observations.compactMap { obs in
+            let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let box = obs.boundingBox.standardized.intersection(unit)
+            guard !trimmed.isEmpty, !box.isNull, !box.isEmpty,
+                  box.width > 0.001, box.height > 0.001 else {
+                return nil
+            }
+            return VisionTextObservation(
+                text: trimmed,
+                boundingBox: box,
+                confidence: min(max(obs.confidence, 0), 1)
+            )
+        }
+        guard !cleaned.isEmpty else {
+            return PageParseOutput(
+                chatTitle: nil,
+                isGroupByTitle: false,
+                messages: [],
+                averageConfidence: 0,
+                lowConfidenceRatio: 0
+            )
+        }
+
+        // Separate top nav bar title, status bar chrome, bottom input chrome, and chat body.
+        var navCandidates: [VisionTextObservation] = []
+        var bodyObservations: [VisionTextObservation] = []
+
+        for obs in cleaned {
+            let midY = obs.boundingBox.midY
+            if midY > 0.945 {
+                // Status bar (carrier, time, Wi-Fi, battery).
+                continue
+            }
+            if midY >= 0.875 && midY <= 0.945 {
+                if isUsefulTitleCandidate(obs) {
+                    navCandidates.append(obs)
+                }
+                continue
+            }
+            if midY < 0.095 && isInputChrome(obs.text) {
+                continue
+            }
+            bodyObservations.append(obs)
+        }
+
+        let navTitle = navCandidates
+            .sorted { abs($0.boundingBox.midX - 0.5) < abs($1.boundingBox.midX - 0.5) }
+            .first?
+            .text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let isGroupTitle = navTitle.map(matchesGroupTitle) ?? false
+
+        let averageConfidence = bodyObservations.isEmpty
+            ? cleaned.reduce(Float(0)) { $0 + $1.confidence } / Float(cleaned.count)
+            : bodyObservations.reduce(Float(0)) { $0 + $1.confidence } / Float(bodyObservations.count)
+        let lowCount = bodyObservations.filter { $0.confidence < 0.55 }.count
+        let lowRatio = bodyObservations.isEmpty ? 0 : Float(lowCount) / Float(bodyObservations.count)
+
+        let blocks = assembleChatBlocks(
+            from: bodyObservations,
+            bubbleToneSampler: page.bubbleToneSampler
+        )
+
+        var messages: [ChatMessageSegment] = []
+        var pendingTimestamp: String?
+        var pendingGroupSender: String?
+        var index = 0
+
+        while index < blocks.count {
+            let block = blocks[index]
+            let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else {
+                index += 1
+                continue
+            }
+
+            // Centered timestamp line.
+            if isCentered(block.box), isTimestampText(text) {
+                pendingTimestamp = text
+                pendingGroupSender = nil
+                index += 1
+                continue
+            }
+
+            // System notice (recall, poke, friend request, etc.).
+            if isCentered(block.box) && isSystemMessageText(text) {
+                let markers = detectNonTextMarkers(in: text, isSystem: true)
+                messages.append(ChatMessageSegment(
+                    screenshotIndex: page.screenshotIndex,
+                    role: .system,
+                    text: text,
+                    timestampText: pendingTimestamp,
+                    nonTextMarkers: markers,
+                    confidence: block.confidence,
+                    normalizedBox: block.box
+                ))
+                pendingTimestamp = nil
+                pendingGroupSender = nil
+                index += 1
+                continue
+            }
+
+            // Group-chat nickname directly above a left-aligned bubble.
+            if index + 1 < blocks.count {
+                let nextBlock = blocks[index + 1]
+                if looksLikeGroupNickname(
+                    block,
+                    above: nextBlock,
+                    isGroupByTitle: isGroupTitle
+                ) {
+                    pendingGroupSender = text
+                    index += 1
+                    continue
+                }
+            }
+
+            let baseRole = resolveSpeakerRole(for: block)
+            let finalRole: ChatMessageRole
+            if case .other = baseRole, let nickname = pendingGroupSender {
+                finalRole = .groupMember(name: nickname)
+            } else {
+                finalRole = baseRole
+            }
+            pendingGroupSender = nil
+
+            let markers = detectNonTextMarkers(in: text, isSystem: false)
+            messages.append(ChatMessageSegment(
+                screenshotIndex: page.screenshotIndex,
+                role: finalRole,
+                text: text,
+                timestampText: pendingTimestamp,
+                nonTextMarkers: markers,
+                confidence: block.confidence,
+                normalizedBox: block.box
+            ))
+            pendingTimestamp = nil
+            index += 1
+        }
+
+        return PageParseOutput(
+            chatTitle: navTitle,
+            isGroupByTitle: isGroupTitle,
+            messages: messages,
+            averageConfidence: averageConfidence,
+            lowConfidenceRatio: lowRatio
+        )
+    }
+
+    private static func assembleChatBlocks(
+        from observations: [VisionTextObservation],
+        bubbleToneSampler: (@Sendable (CGRect) -> WeChatBubbleTone)?
+    ) -> [TextBlock] {
+        guard !observations.isEmpty else { return [] }
+        let ordered = ScreenshotOCRAssembler.readingOrder(observations)
+
+        // Step 1: group horizontally adjacent tokens on the same visual line.
+        var lineBlocks: [TextBlock] = []
+        var activeText = ""
+        var activeBox = CGRect.zero
+        var activeConfSum: Float = 0
+        var activeCount = 0
+
+        func flushLine() {
+            guard activeCount > 0, !activeText.isEmpty else { return }
+            let tone = bubbleToneSampler?(activeBox) ?? .unknown
+            lineBlocks.append(TextBlock(
+                text: activeText,
+                box: activeBox,
+                lineCount: 1,
+                confidence: activeConfSum / Float(activeCount),
+                tone: tone
+            ))
+            activeText = ""
+            activeBox = .zero
+            activeConfSum = 0
+            activeCount = 0
+        }
+
+        for obs in ordered {
+            let text = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let box = obs.boundingBox.standardized
+            guard !text.isEmpty else { continue }
+            if activeCount == 0 {
+                activeText = text
+                activeBox = box
+                activeConfSum = obs.confidence
+                activeCount = 1
+                continue
+            }
+            let sameLine = abs(activeBox.midY - box.midY) <= max(0.018, min(activeBox.height, box.height) * 0.55)
+            let gap = box.minX - activeBox.maxX
+            let maxInlineGap = max(min(activeBox.height, box.height) * 1.4, 0.032)
+            if sameLine && gap >= -0.015 && gap <= maxInlineGap {
+                activeText = joinInlineText(activeText, text)
+                activeBox = activeBox.union(box)
+                activeConfSum += obs.confidence
+                activeCount += 1
+            } else {
+                flushLine()
+                activeText = text
+                activeBox = box
+                activeConfSum = obs.confidence
+                activeCount = 1
+            }
+        }
+        flushLine()
+
+        // Step 2: merge tightly wrapped lines inside the same bubble, avoiding
+        // merging a group-chat nickname line or separate timestamps/bubbles.
+        var merged: [TextBlock] = []
+        for candidate in lineBlocks {
+            guard let lastIndex = merged.indices.last else {
+                merged.append(candidate)
+                continue
+            }
+            let prev = merged[lastIndex]
+            let prevLineH = prev.box.height / CGFloat(max(1, prev.lineCount))
+            let candH = candidate.box.height
+            let minH = min(prevLineH, candH)
+            let maxH = max(prevLineH, candH)
+            let heightSimilar = maxH > 0 && (minH / maxH) >= 0.80
+            let avgH = (prevLineH + candH) * 0.5
+            let verticalGap = prev.box.minY - candidate.box.maxY
+            let tightGap = verticalGap >= -avgH * 0.2 && verticalGap <= avgH * 0.45
+            let leftAligned = abs(prev.box.minX - candidate.box.minX) <= 0.025
+            let rightAligned = abs(prev.box.maxX - candidate.box.maxX) <= 0.025
+            let toneCompatible = prev.tone == .unknown || candidate.tone == .unknown || prev.tone == candidate.tone
+            let prevNotMeta = !isTimestampText(prev.text) && !isSystemMessageText(prev.text) && !isVoiceOrMarkerOnly(prev.text)
+            let candNotMeta = !isTimestampText(candidate.text) && !isSystemMessageText(candidate.text) && !isVoiceOrMarkerOnly(candidate.text)
+            let looksLikeNicknameAbove = prev.lineCount == 1
+                && prev.text.count <= 16
+                && prev.box.minX <= 0.30
+                && prev.box.height < candH * 0.88
+                && !isCentered(prev.box)
+
+            if heightSimilar
+                && tightGap
+                && (leftAligned || rightAligned)
+                && toneCompatible
+                && prevNotMeta
+                && candNotMeta
+                && !looksLikeNicknameAbove {
+                let totalLines = prev.lineCount + candidate.lineCount
+                let combinedConf = (prev.confidence * Float(prev.lineCount) + candidate.confidence * Float(candidate.lineCount))
+                    / Float(totalLines)
+                let combinedBox = prev.box.union(candidate.box)
+                let resolvedTone = prev.tone == .greenMe || candidate.tone == .greenMe
+                    ? .greenMe
+                    : (prev.tone == .unknown ? candidate.tone : prev.tone)
+                merged[lastIndex] = TextBlock(
+                    text: joinInlineText(prev.text, candidate.text),
+                    box: combinedBox,
+                    lineCount: totalLines,
+                    confidence: combinedConf,
+                    tone: resolvedTone
+                )
+            } else {
+                merged.append(candidate)
+            }
+        }
+        return merged
+    }
+
+    private static func resolveSpeakerRole(for block: TextBlock) -> ChatMessageRole {
+        let box = block.box
+        if block.tone == .greenMe && box.maxX >= 0.55 {
+            return .me
+        }
+        let leftMargin = box.minX
+        let rightMargin = 1.0 - box.maxX
+        if (rightMargin + 0.05 < leftMargin && box.midX > 0.52)
+            || (box.minX >= 0.42 && box.maxX >= 0.72) {
+            return .me
+        }
+        if (leftMargin + 0.05 < rightMargin && box.midX < 0.52)
+            || box.minX <= 0.28 {
+            if block.tone == .greenMe {
+                return .me
+            }
+            return .other
+        }
+        if rightMargin < leftMargin - 0.02 {
+            return .me
+        }
+        return .other
+    }
+
+    private static func looksLikeGroupNickname(
+        _ candidate: TextBlock,
+        above next: TextBlock,
+        isGroupByTitle: Bool
+    ) -> Bool {
+        guard candidate.lineCount == 1,
+              candidate.tone != .greenMe,
+              next.tone != .greenMe,
+              !isCentered(candidate.box),
+              candidate.box.minX <= 0.30,
+              candidate.box.width <= 0.42,
+              next.box.minX <= 0.32 else {
+            return false
+        }
+        let text = candidate.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 20,
+              !isTimestampText(text),
+              !isSystemMessageText(text),
+              !isVoiceOrMarkerOnly(text) else {
+            return false
+        }
+        let verticalGap = candidate.box.minY - next.box.maxY
+        guard verticalGap >= -0.005, verticalGap <= 0.055 else {
+            return false
+        }
+        let nextLineHeight = next.box.height / CGFloat(max(1, next.lineCount))
+        let horizontalClose = abs(candidate.box.minX - next.box.minX) <= 0.06
+        guard horizontalClose else { return false }
+        if isGroupByTitle {
+            return candidate.box.height <= nextLineHeight * 0.96
+        }
+        // Without a `(N)` group title, require the nickname label to be noticeably smaller
+        // than the bubble text so normal consecutive lines aren't misread as nicknames.
+        return candidate.box.height < nextLineHeight * 0.85
+    }
+
+    private static func isUsefulTitleCandidate(_ obs: VisionTextObservation) -> Bool {
+        let trimmed = obs.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 32 else { return false }
+        if navNoiseTokens.contains(trimmed) { return false }
+        if matches(regex: digitsOnlyRegex, in: trimmed) { return false }
+        // Ignore far-left back button or far-right menu icon.
+        return obs.boundingBox.midX >= 0.18 && obs.boundingBox.midX <= 0.82
+    }
+
+    private static func isInputChrome(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        if inputChromePhrases.contains(where: { trimmed.contains($0) }) { return true }
+        return trimmed.count <= 2
+    }
+
+    private static func isCentered(_ box: CGRect) -> Bool {
+        box.midX >= 0.25 && box.midX <= 0.75 && box.width <= 0.65
+    }
+
+    private static func matchesGroupTitle(_ title: String) -> Bool {
+        matches(regex: groupTitleRegex, in: title)
+    }
+
+    private static func isTimestampText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= 28 else { return false }
+        return matches(regex: timeOnlyRegex, in: trimmed) || matches(regex: dateTimeRegex, in: trimmed)
+    }
+
+    private static func isSystemMessageText(_ text: String) -> Bool {
+        systemPhrases.contains(where: { text.contains($0) })
+    }
+
+    private static func isVoiceOrMarkerOnly(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return matches(regex: voiceDurationRegex, in: trimmed)
+            || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count <= 10)
+    }
+
+    private static func detectNonTextMarkers(in text: String, isSystem: Bool) -> [ChatNonTextMarker] {
+        var markers: [ChatNonTextMarker] = []
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isSystem && trimmed.contains("撤回了一条消息") {
+            markers.append(.recalled)
+            return markers
+        }
+        if let durationMatch = voiceDurationRegex.firstMatch(
+            in: trimmed,
+            options: [],
+            range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        ), durationMatch.numberOfRanges > 1,
+           let range = Range(durationMatch.range(at: 1), in: trimmed) {
+            markers.append(.voiceWithoutTranscript(durationText: "\(trimmed[range])\""))
+        } else if matches(regex: voiceBracketRegex, in: trimmed) {
+            markers.append(.voiceWithoutTranscript(durationText: nil))
+        }
+        if trimmed.contains("[动画表情]") || trimmed.contains("[表情]") || trimmed.contains("表情包") {
+            markers.append(.sticker)
+        }
+        if trimmed.contains("[图片]") {
+            markers.append(.image)
+        }
+        if trimmed.contains("[视频]") {
+            markers.append(.video)
+        }
+        if trimmed.contains("[转账]") || trimmed.contains("已收款") || trimmed.contains("待确认收款") {
+            markers.append(.transfer)
+        }
+        if trimmed.contains("[微信红包]") || trimmed.contains("[红包]") {
+            markers.append(.redPacket)
+        }
+        if trimmed.contains("[文件]") {
+            markers.append(.file)
+        }
+        if trimmed.contains("[链接]") {
+            markers.append(.link)
+        }
+        if trimmed.contains("[语音通话]") || trimmed.contains("[视频通话]")
+            || trimmed.contains("对方已拒绝") || trimmed.contains("已取消") {
+            markers.append(.call)
+        }
+        return markers
+    }
+
+    private static func inferConversationKind(
+        isGroupByTitle: Bool,
+        messages: [ChatMessageSegment]
+    ) -> ChatConversationKind {
+        if isGroupByTitle { return .group }
+        let groupMembers = Set(messages.compactMap { msg -> String? in
+            if case .groupMember(let name) = msg.role { return name }
+            return nil
+        })
+        if !groupMembers.isEmpty { return .group }
+        var mentions = Set<String>()
+        for msg in messages {
+            let ns = msg.text as NSString
+            let range = NSRange(location: 0, length: ns.length)
+            for match in atMentionRegex.matches(in: msg.text, options: [], range: range) {
+                mentions.insert(ns.substring(with: match.range))
+            }
+        }
+        if mentions.count >= 2 { return .group }
+        if messages.contains(where: { $0.role == .other || $0.role == .me }) {
+            return .direct
+        }
+        return .unknown
+    }
+
+    private static func findOverlapLength(
+        previous: [ChatMessageSegment],
+        current: [ChatMessageSegment]
+    ) -> Int {
+        let maxCandidate = min(6, min(previous.count, current.count))
+        guard maxCandidate > 0 else { return 0 }
+        for length in stride(from: maxCandidate, through: 1, by: -1) {
+            let suffix = previous.suffix(length)
+            let prefix = current.prefix(length)
+            let allMatch = zip(suffix, prefix).allSatisfy { lhs, rhs in
+                lhs.role == rhs.role
+                    && normalizedForOverlap(lhs.text) == normalizedForOverlap(rhs.text)
+                    && !normalizedForOverlap(lhs.text).isEmpty
+            }
+            if allMatch {
+                return length
+            }
+        }
+        return 0
+    }
+
+    private static func normalizedForOverlap(_ text: String) -> String {
+        text.unicodeScalars
+            .filter { !punctuationOnlyChars.contains($0) }
+            .map(String.init)
+            .joined()
+            .lowercased()
+    }
+
+    private static func isContextInsufficient(_ messages: [ChatMessageSegment]) -> Bool {
+        let conversational = messages.filter { $0.role != .system }
+        let counterparty = conversational.filter { $0.role.isCounterparty }
+        guard !counterparty.isEmpty else { return true }
+
+        let meaningfulCounterpartyText = counterparty.contains { msg in
+            let stripped = msg.text.trimmingCharacters(in: punctuationOnlyChars)
+            return !stripped.isEmpty && !isVoiceOrMarkerOnly(msg.text)
+        }
+        if !meaningfulCounterpartyText { return true }
+
+        let totalChars = conversational.reduce(0) { total, msg in
+            total + msg.text.filter { !$0.isWhitespace }.count
+        }
+        return conversational.count <= 1 && totalChars <= 12
+    }
+
+    private static func formatTranscript(
+        messages: [ChatMessageSegment],
+        chatTitle: String?
+    ) -> String {
+        var lines: [String] = []
+        if let chatTitle, !chatTitle.isEmpty {
+            lines.append("会话标题：\(chatTitle)")
+        }
+        var currentScreenshot: Int?
+        for msg in messages {
+            if currentScreenshot != msg.screenshotIndex {
+                currentScreenshot = msg.screenshotIndex
+                lines.append("[截图 \(msg.screenshotIndex)]")
+            }
+            if let timestamp = msg.timestampText, !timestamp.isEmpty {
+                lines.append("[时间] \(timestamp)")
+            }
+            var body = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !msg.nonTextMarkers.isEmpty {
+                let markerText = msg.nonTextMarkers.map(\.transcriptNotation).joined(separator: " ")
+                if isVoiceOrMarkerOnly(body) || body.isEmpty {
+                    body = markerText
+                } else if !body.contains(markerText) {
+                    body += " \(markerText)"
+                }
+            }
+            lines.append("\(msg.role.displayLabel)：\(body)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func joinInlineText(_ lhs: String, _ rhs: String) -> String {
+        guard let last = lhs.last, let first = rhs.first else { return lhs + rhs }
+        if isCJK(last) && isCJK(first) {
+            return lhs + rhs
+        }
+        return lhs + " " + rhs
+    }
+
+    private static func isCJK(_ character: Character) -> Bool {
+        character.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (0x3400...0x4DBF).contains(v)
+                || (0x4E00...0x9FFF).contains(v)
+                || (0x3040...0x30FF).contains(v)
+                || (0xAC00...0xD7AF).contains(v)
+        }
+    }
+
+    private static func matches(regex: NSRegularExpression, in text: String) -> Bool {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+}
+
+private struct SendableChatImage: @unchecked Sendable {
+    let image: CGImage
+}

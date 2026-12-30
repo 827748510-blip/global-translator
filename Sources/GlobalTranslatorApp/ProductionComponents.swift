@@ -66,6 +66,9 @@ extension ApplicationControllerComponents {
             screenshotTranslatedImagePresenterFactory: {
                 ScreenshotTranslatedImagePanelController()
             },
+            weChatChatPresenterFactory: {
+                WeChatChatAssistantWindowController()
+            },
             coordinatorFactory: { backends, eventSink in
                 TranslationCoordinator(backends: backends, eventSink: eventSink)
             },
