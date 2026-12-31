@@ -1025,7 +1025,7 @@ public final class WeChatScreenshotContextExtractor: WeChatScreenshotExtracting,
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isTimestampText(trimmed) else { return nil }
         // Split on the first top-level colon outside parentheses so times inside
-        // WeCom nicknames like `刘利 (图图 (12.25/14:00-12.31/18:30 请假)):` stay intact.
+        // WeCom nicknames like `乙同事 (阿乙 (01.01/09:00-01.02/18:00 请假)):` stay intact.
         var depth = 0
         var colonIndex: String.Index?
         for idx in trimmed.indices {
