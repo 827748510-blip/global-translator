@@ -142,10 +142,10 @@ struct WeChatChatAssistantTests {
         vm.phase = .completed(ChatIntentAnalysisResult(
             conversationKind: .group,
             addressedStatus: .likelyToOthers,
-            addressedExplanation: "黄康在引用并回复刘利关于请假的发言，没有 @ 你或你的消息。",
+            addressedExplanation: "丙同事在引用并回复乙同事关于请假的发言，没有 @ 你或你的消息。",
             confidence: .medium,
-            intentSummary: "黄康在回应刘利，表示可以先考虑，等休假回来再商量。",
-            keySignals: ["引用刘利的发言", "无 @ 你或右侧消息"],
+            intentSummary: "丙同事在回应乙同事，表示可以先考虑，等休假回来再商量。",
+            keySignals: ["引用乙同事的发言", "无 @ 你或右侧消息"],
             uncertainties: ["尚不明确是否涉及外部联调"],
             replySuggestions: [
                 ChatReplySuggestion(

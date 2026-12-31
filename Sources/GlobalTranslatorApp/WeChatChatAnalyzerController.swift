@@ -470,14 +470,17 @@ public final class WeChatChatAnalyzerController: WeChatChatAssistantActions {
 
             let outgoingTranscript: String
             let outgoingNote: String
+            let outgoingChatTitle: String?
             var redactionCount = 0
             if redactSensitiveInfo {
                 let transcriptResult = ChatPrivacyRedactor.redact(rawTranscript)
                 let noteResult = ChatPrivacyRedactor.redact(userNote)
+                let titleResult = ChatPrivacyRedactor.redact(context?.chatTitle ?? "")
                 outgoingTranscript = transcriptResult.redactedText
                 outgoingNote = noteResult.redactedText
-                redactionCount = transcriptResult.replacementCount + noteResult.replacementCount
-                let combinedCategories = Array(Set(transcriptResult.detectedCategories + noteResult.detectedCategories))
+                outgoingChatTitle = titleResult.redactedText.isEmpty ? nil : titleResult.redactedText
+                redactionCount = transcriptResult.replacementCount + noteResult.replacementCount + titleResult.replacementCount
+                let combinedCategories = Array(Set(transcriptResult.detectedCategories + noteResult.detectedCategories + titleResult.detectedCategories))
                     .sorted { $0.rawValue < $1.rawValue }
                 if redactionCount > 0 {
                     notices.append(ChatQualityNotice(
@@ -492,9 +495,11 @@ public final class WeChatChatAnalyzerController: WeChatChatAssistantActions {
             } else {
                 outgoingTranscript = rawTranscript
                 outgoingNote = userNote
+                outgoingChatTitle = context?.chatTitle
                 let detectedTranscript = ChatPrivacyRedactor.detect(rawTranscript)
                 let detectedNote = ChatPrivacyRedactor.detect(userNote)
-                if !detectedTranscript.isEmpty || !detectedNote.isEmpty {
+                let detectedTitle = ChatPrivacyRedactor.detect(context?.chatTitle ?? "")
+                if !detectedTranscript.isEmpty || !detectedNote.isEmpty || !detectedTitle.isEmpty {
                     notices.append(ChatQualityNotice(
                         kind: .sensitiveContentDetected,
                         severity: .warning,
@@ -518,7 +523,7 @@ public final class WeChatChatAnalyzerController: WeChatChatAssistantActions {
                 let result = try await activeAnalyzer.analyzeWeChatChat(
                     transcript: outgoingTranscript,
                     conversationKind: conversationKind,
-                    chatTitle: context?.chatTitle,
+                    chatTitle: outgoingChatTitle,
                     notices: notices,
                     userNote: outgoingNote.isEmpty ? nil : outgoingNote
                 )

@@ -210,10 +210,10 @@ struct WeChatChatAnalysisTests {
         let toOthersRaw = """
         {
           "addressedStatus": "likelyToOthers",
-          "addressedExplanation": "黄康在引用并回复刘利关于请假与年会的发言，记录中没有你的发言或 @ 你。",
+          "addressedExplanation": "丙同事在引用并回复乙同事关于请假与年会的发言，记录中没有你的发言或 @ 你。",
           "confidence": "medium",
-          "intentSummary": "黄康在回应刘利，表示可以先考虑，等刘利休假回来再商量并让对方放松。",
-          "keySignals": ["引用刘利的发言", "无 @ 你或右侧消息"],
+          "intentSummary": "丙同事在回应乙同事，表示可以先考虑，等乙同事休假回来再商量并让对方放松。",
+          "keySignals": ["引用乙同事的发言", "无 @ 你或右侧消息"],
           "uncertainties": ["缺少此前年会讨论前情"],
           "replySuggestions": [
             {"strategy": "顺手附和", "tone": "轻松", "replyText": "支持，等回来再一起对细节～", "rationale": "通常无需插话；若想参与可轻松附和。"}
@@ -226,7 +226,7 @@ struct WeChatChatAnalysisTests {
             baseNotices: []
         )
         #expect(toOthers.addressedStatus == .likelyToOthers)
-        #expect(toOthers.addressedExplanation?.contains("黄康") == true)
+        #expect(toOthers.addressedExplanation?.contains("丙同事") == true)
         #expect(toOthers.confidence == .medium)
 
         let broadcastRaw = """
@@ -278,15 +278,15 @@ struct WeChatChatAnalysisTests {
     func codableRoundTripSupportsQuotesAndAddressedStatusAndLegacyJSON() throws {
         let segment = ChatMessageSegment(
             screenshotIndex: 1,
-            role: .groupMember(name: "黄康"),
+            role: .groupMember(name: "丙同事"),
             text: "可以考虑，等你回来再商量",
-            quotedSpeaker: "刘利",
+            quotedSpeaker: "乙同事",
             quotedText: "我这一天和婷婷交流了好多",
             confidence: 0.5
         )
         let encodedSegment = try JSONEncoder().encode(segment)
         let decodedSegment = try JSONDecoder().decode(ChatMessageSegment.self, from: encodedSegment)
-        #expect(decodedSegment.quotedSpeaker == "刘利")
+        #expect(decodedSegment.quotedSpeaker == "乙同事")
         #expect(decodedSegment.quotedText == "我这一天和婷婷交流了好多")
 
         let legacySegmentJSON = """
@@ -306,9 +306,9 @@ struct WeChatChatAnalysisTests {
         let result = ChatIntentAnalysisResult(
             conversationKind: .group,
             addressedStatus: .likelyToOthers,
-            addressedExplanation: "黄康在回复刘利。",
+            addressedExplanation: "丙同事在回复乙同事。",
             confidence: .medium,
-            intentSummary: "黄康建议刘利休假回来再聊。",
+            intentSummary: "丙同事建议乙同事休假回来再聊。",
             replySuggestions: [
                 ChatReplySuggestion(strategy: "确认", tone: "温和", replyText: "好的，收到。", rationale: "简短稳妥")
             ]
@@ -316,7 +316,7 @@ struct WeChatChatAnalysisTests {
         let encodedResult = try JSONEncoder().encode(result)
         let decodedResult = try JSONDecoder().decode(ChatIntentAnalysisResult.self, from: encodedResult)
         #expect(decodedResult.addressedStatus == .likelyToOthers)
-        #expect(decodedResult.addressedExplanation == "黄康在回复刘利。")
+        #expect(decodedResult.addressedExplanation == "丙同事在回复乙同事。")
 
         let legacyResultJSON = """
         {

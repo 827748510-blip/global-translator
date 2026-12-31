@@ -35,7 +35,7 @@ struct WeChatChatAnalyzerControllerTests {
         let replyContent = "我不太方便在微信里发验证码和密钥，我们可以电话确认下需求。"
 
         let fakeContext = ChatConversationContext(
-            chatTitle: "王总",
+            chatTitle: "王总 \(secretPhone)",
             conversationKind: .direct,
             messages: [
                 ChatMessageSegment(
@@ -88,6 +88,8 @@ struct WeChatChatAnalyzerControllerTests {
         #expect(!stubAnalyzer.lastTranscript.contains(secretPhone))
         #expect(!stubAnalyzer.lastTranscript.contains(secretToken))
         #expect(stubAnalyzer.lastTranscript.contains("[手机号1]"))
+        #expect(stubAnalyzer.lastChatTitle?.contains(secretPhone) == false)
+        #expect(stubAnalyzer.lastChatTitle?.contains("[手机号1]") == true)
 
         // Copy reply suggestion works.
         let suggestion = try #require(result.replySuggestions.first)
@@ -423,6 +425,7 @@ private final class StubWeChatAnalyzer: WeChatChatAnalyzing {
     let replyText: String
     private(set) var callCount = 0
     private(set) var lastTranscript = ""
+    private(set) var lastChatTitle: String?
     private(set) var lastNotices: [ChatQualityNotice] = []
 
     init(replyText: String) {
@@ -432,12 +435,13 @@ private final class StubWeChatAnalyzer: WeChatChatAnalyzing {
     func analyzeWeChatChat(
         transcript: String,
         conversationKind: ChatConversationKind,
-        chatTitle _: String?,
+        chatTitle: String?,
         notices: [ChatQualityNotice],
         userNote _: String?
     ) async throws -> ChatIntentAnalysisResult {
         callCount += 1
         lastTranscript = transcript
+        lastChatTitle = chatTitle
         lastNotices = notices
         return ChatIntentAnalysisResult(
             conversationKind: conversationKind,
